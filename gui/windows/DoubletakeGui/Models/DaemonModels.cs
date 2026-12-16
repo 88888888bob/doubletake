@@ -1,0 +1,278 @@
+using System.Text.Json.Serialization;
+
+namespace DoubletakeGui.Models;
+
+/// <summary>
+/// 对应 internal/daemon/daemon.go 中的 Response 结构体。
+/// </summary>
+public sealed class DaemonResponse
+{
+    [JsonPropertyName("shared_audio")]
+    public SharedAudioStats? SharedAudio { get; set; }
+
+    [JsonPropertyName("video_encoders")]
+    public int VideoEncoders { get; set; }
+
+    [JsonPropertyName("playout_latency_ms")]
+    public long PlayoutLatencyMs { get; set; }
+
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("state")]
+    public string State { get; set; } = string.Empty;
+
+    [JsonPropertyName("device")]
+    public string? Device { get; set; }
+
+    [JsonPropertyName("device_ip")]
+    public string? DeviceIp { get; set; }
+
+    [JsonPropertyName("has_audio")]
+    public bool HasAudio { get; set; }
+
+    [JsonPropertyName("audio_muted")]
+    public bool AudioMuted { get; set; }
+
+    [JsonPropertyName("volume_db")]
+    public double? VolumeDb { get; set; }
+
+    [JsonPropertyName("needs_pin")]
+    public bool NeedsPin { get; set; }
+
+    [JsonPropertyName("needs_credential")]
+    public bool NeedsCredential { get; set; }
+
+    [JsonPropertyName("credential_kind")]
+    public string? CredentialKind { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+
+    [JsonPropertyName("display")]
+    public string? Display { get; set; }
+
+    [JsonPropertyName("displays")]
+    public List<CaptureDisplay> Displays { get; set; } = [];
+
+    [JsonPropertyName("devices")]
+    public List<DeviceInfo> Devices { get; set; } = [];
+
+    [JsonPropertyName("streams")]
+    public List<StreamInfo> Streams { get; set; } = [];
+}
+
+public sealed class SharedAudioStats
+{
+    [JsonPropertyName("sources")]
+    public int Sources { get; set; }
+
+    [JsonPropertyName("encoders")]
+    public int Encoders { get; set; }
+
+    [JsonPropertyName("receivers")]
+    public int Receivers { get; set; }
+}
+
+/// <summary>
+/// 对应 internal/airplay/display.go 中的 CaptureDisplay。
+/// </summary>
+public sealed class CaptureDisplay
+{
+    [JsonPropertyName("index")]
+    public int Index { get; set; }
+
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("primary")]
+    public bool Primary { get; set; }
+
+    [JsonPropertyName("x")]
+    public int X { get; set; }
+
+    [JsonPropertyName("y")]
+    public int Y { get; set; }
+
+    [JsonPropertyName("width")]
+    public int Width { get; set; }
+
+    [JsonPropertyName("height")]
+    public int Height { get; set; }
+
+    /// <summary>
+    /// 传给 -display 的选择器。空字符串表示默认（不传 -display）。
+    /// </summary>
+    [JsonIgnore]
+    public string SelectorValue { get; init; } = string.Empty;
+
+    [JsonIgnore]
+    public string? CustomLabel { get; init; }
+
+    [JsonIgnore]
+    public string DisplayLabel
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(CustomLabel))
+            {
+                return CustomLabel;
+            }
+
+            var role = Primary ? "主屏" : "副屏";
+            var title = string.IsNullOrWhiteSpace(Name) ? Id : Name;
+            return $"[{Index}] {title} ({Width}x{Height}, {role})";
+        }
+    }
+
+    public string EffectiveSelector => !string.IsNullOrEmpty(SelectorValue) ? SelectorValue : Id;
+}
+
+/// <summary>
+/// 对应 internal/daemon/daemon.go 中的 DeviceInfo。
+/// </summary>
+public sealed class DeviceInfo
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("model")]
+    public string Model { get; set; } = string.Empty;
+
+    [JsonPropertyName("ip")]
+    public string Ip { get; set; } = string.Empty;
+
+    [JsonPropertyName("port")]
+    public int Port { get; set; }
+
+    [JsonPropertyName("device_id")]
+    public string DeviceId { get; set; } = string.Empty;
+
+    [JsonPropertyName("audio_only")]
+    public bool AudioOnly { get; set; }
+
+    [JsonIgnore]
+    public string Subtitle => AudioOnly
+        ? $"{Ip}:{Port}  •  纯音频  •  {Model}"
+        : $"{Ip}:{Port}  •  {Model}";
+}
+
+/// <summary>
+/// 对应 internal/daemon/daemon.go 中的 StreamInfo。
+/// </summary>
+public sealed class StreamInfo
+{
+    [JsonPropertyName("device")]
+    public string Device { get; set; } = string.Empty;
+
+    [JsonPropertyName("device_ip")]
+    public string DeviceIp { get; set; } = string.Empty;
+
+    [JsonPropertyName("state")]
+    public string State { get; set; } = string.Empty;
+
+    [JsonPropertyName("display")]
+    public string? Display { get; set; }
+
+    [JsonPropertyName("audio_only")]
+    public bool AudioOnly { get; set; }
+
+    [JsonPropertyName("has_audio")]
+    public bool HasAudio { get; set; }
+
+    [JsonPropertyName("audio_muted")]
+    public bool AudioMuted { get; set; }
+
+    [JsonPropertyName("credential_kind")]
+    public string? CredentialKind { get; set; }
+
+    [JsonPropertyName("width")]
+    public int Width { get; set; }
+
+    [JsonPropertyName("height")]
+    public int Height { get; set; }
+
+    [JsonPropertyName("fps")]
+    public int Fps { get; set; }
+
+    [JsonPropertyName("codec")]
+    public string? Codec { get; set; }
+
+    [JsonPropertyName("bitrate_kbps")]
+    public int BitrateKbps { get; set; }
+
+    [JsonPropertyName("encoder")]
+    public string? Encoder { get; set; }
+
+    [JsonPropertyName("hardware_encoded")]
+    public bool HardwareEncoded { get; set; }
+
+    [JsonPropertyName("adaptive")]
+    public bool Adaptive { get; set; }
+
+    [JsonPropertyName("estimated_bandwidth_kbps")]
+    public int EstimatedBandwidthKbps { get; set; }
+
+    [JsonPropertyName("audio_lead_ms")]
+    public long AudioLeadMs { get; set; }
+
+    [JsonPropertyName("video_lead_ms")]
+    public long VideoLeadMs { get; set; }
+
+    [JsonPropertyName("protocol")]
+    public string? Protocol { get; set; }
+
+    [JsonPropertyName("media_source")]
+    public string? MediaSource { get; set; }
+
+    [JsonIgnore]
+    public string StateLabel => State switch
+    {
+        "streaming" => "投屏中",
+        "connecting" => "连接中",
+        "pin_required" => "等待认证",
+        "idle" => "空闲",
+        _ => State
+    };
+
+    [JsonIgnore]
+    public string VideoSummary
+    {
+        get
+        {
+            if (AudioOnly)
+            {
+                return "纯音频";
+            }
+
+            var res = Width > 0 && Height > 0 ? $"{Width}x{Height}@{Fps}fps" : "-";
+            var enc = string.IsNullOrWhiteSpace(Encoder) ? (Codec ?? "-") : $"{Codec}/{Encoder}";
+            var br = BitrateKbps > 0 ? $"{BitrateKbps} kbps" : "自动码率";
+            return $"{res}  •  {enc}  •  {br}";
+        }
+    }
+
+    [JsonIgnore]
+    public string DisplaySummary => string.IsNullOrWhiteSpace(Display) ? "默认屏幕" : Display;
+
+    [JsonIgnore]
+    public string AudioSummary => !HasAudio
+        ? "无音频"
+        : AudioMuted ? "已静音" : $"延迟 A:{AudioLeadMs}ms / V:{VideoLeadMs}ms";
+}
+
+/// <summary>
+/// 封装 doubletake ctl 命令行调用结果。
+/// </summary>
+public sealed class CliResult<T>
+{
+    public bool Success { get; init; }
+    public int ExitCode { get; init; }
+    public string StdOut { get; init; } = string.Empty;
+    public string StdErr { get; init; } = string.Empty;
+    public T? Data { get; init; }
+    public string? ErrorMessage { get; init; }
+}

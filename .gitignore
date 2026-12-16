@@ -5,3 +5,6 @@
 /doubletake-ctl
 /doubletake-manpages.tar.gz
 /SHA256SUMS
+gui/windows/**/bin/
+gui/windows/**/obj/
+.vs/

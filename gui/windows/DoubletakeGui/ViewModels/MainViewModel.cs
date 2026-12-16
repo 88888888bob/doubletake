@@ -1,0 +1,806 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Threading;
+using DoubletakeGui.Models;
+using DoubletakeGui.Services;
+
+namespace DoubletakeGui.ViewModels;
+
+public sealed class CredentialPromptRequest
+{
+    public string TargetLabel { get; init; } = string.Empty;
+    public string TargetIp { get; init; } = string.Empty;
+    public string CredentialKind { get; init; } = "pin";
+}
+
+public sealed class MainViewModel : ViewModelBase
+{
+    private readonly AppLogger _logger;
+    private readonly SettingsStore _settingsStore;
+    private readonly DoubletakeCliService _cli;
+    private readonly DispatcherTimer _pollTimer;
+    private readonly SemaphoreSlim _pollSemaphore = new(1, 1);
+    private readonly HashSet<string> _promptedPinTargets = new(StringComparer.OrdinalIgnoreCase);
+
+    private string _doubletakePath = string.Empty;
+    private bool _isDaemonRunning;
+    private string _daemonStateText = "未连接";
+    private string _statusBanner = "就绪：请先确认 doubletake.exe 路径并启动守护进程。";
+    private bool _isBusy;
+    private CaptureDisplay? _selectedDisplay;
+    private DeviceInfo? _selectedDevice;
+    private StreamInfo? _selectedStream;
+    private string _manualTargetIp = string.Empty;
+    private double _volumeDb = -6.0;
+    private string _resolution = "max";
+    private int _fps = 30;
+    private bool _noAudio;
+    private bool _debugLogging;
+
+    public ObservableCollection<CaptureDisplay> Displays { get; } = [];
+    public ObservableCollection<DeviceInfo> Devices { get; } = [];
+    public ObservableCollection<StreamInfo> Streams { get; } = [];
+    public ObservableCollection<string> LogEntries => _logger.Entries;
+
+    public event Func<CredentialPromptRequest, Task<string?>>? CredentialRequested;
+    public event Func<string?>? BrowseExeRequested;
+
+    public string DoubletakePath
+    {
+        get => _doubletakePath;
+        set
+        {
+            if (SetProperty(ref _doubletakePath, value))
+            {
+                SaveSettings();
+                RefreshCommandStates();
+            }
+        }
+    }
+
+    public bool IsDaemonRunning
+    {
+        get => _isDaemonRunning;
+        private set
+        {
+            if (SetProperty(ref _isDaemonRunning, value))
+            {
+                OnPropertyChanged(nameof(DaemonToggleLabel));
+                RefreshCommandStates();
+            }
+        }
+    }
+
+    public string DaemonToggleLabel => IsDaemonRunning
+        ? (_cli.OwnsDaemonProcess ? "停止 Daemon" : "Daemon 运行中")
+        : "启动 Daemon";
+
+    public string DaemonStateText
+    {
+        get => _daemonStateText;
+        private set => SetProperty(ref _daemonStateText, value);
+    }
+
+    public string StatusBanner
+    {
+        get => _statusBanner;
+        private set => SetProperty(ref _statusBanner, value);
+    }
+
+    public bool IsBusy
+    {
+        get => _isBusy;
+        private set
+        {
+            if (SetProperty(ref _isBusy, value))
+            {
+                RefreshCommandStates();
+            }
+        }
+    }
+
+    public CaptureDisplay? SelectedDisplay
+    {
+        get => _selectedDisplay;
+        set
+        {
+            if (SetProperty(ref _selectedDisplay, value))
+            {
+                SaveSettings();
+            }
+        }
+    }
+
+    public DeviceInfo? SelectedDevice
+    {
+        get => _selectedDevice;
+        set
+        {
+            if (SetProperty(ref _selectedDevice, value))
+            {
+                RefreshCommandStates();
+            }
+        }
+    }
+
+    public StreamInfo? SelectedStream
+    {
+        get => _selectedStream;
+        set
+        {
+            if (SetProperty(ref _selectedStream, value))
+            {
+                RefreshCommandStates();
+            }
+        }
+    }
+
+    public string ManualTargetIp
+    {
+        get => _manualTargetIp;
+        set
+        {
+            if (SetProperty(ref _manualTargetIp, value))
+            {
+                RefreshCommandStates();
+            }
+        }
+    }
+
+    public double VolumeDb
+    {
+        get => _volumeDb;
+        set
+        {
+            if (SetProperty(ref _volumeDb, Math.Round(value, 1)))
+            {
+                OnPropertyChanged(nameof(VolumeDbLabel));
+            }
+        }
+    }
+
+    public string VolumeDbLabel => $"{VolumeDb:0.0} dB";
+
+    public string Resolution
+    {
+        get => _resolution;
+        set
+        {
+            if (SetProperty(ref _resolution, value))
+            {
+                SaveSettings();
+            }
+        }
+    }
+
+    public int Fps
+    {
+        get => _fps;
+        set
+        {
+            if (SetProperty(ref _fps, value))
+            {
+                SaveSettings();
+            }
+        }
+    }
+
+    public bool NoAudio
+    {
+        get => _noAudio;
+        set
+        {
+            if (SetProperty(ref _noAudio, value))
+            {
+                SaveSettings();
+            }
+        }
+    }
+
+    public bool DebugLogging
+    {
+        get => _debugLogging;
+        set
+        {
+            if (SetProperty(ref _debugLogging, value))
+            {
+                SaveSettings();
+            }
+        }
+    }
+
+    public AsyncRelayCommand ToggleDaemonCommand { get; }
+    public AsyncRelayCommand RefreshDisplaysCommand { get; }
+    public AsyncRelayCommand DiscoverDevicesCommand { get; }
+    public AsyncRelayCommand ConnectCommand { get; }
+    public AsyncRelayCommand DisconnectSelectedCommand { get; }
+    public AsyncRelayCommand DisconnectAllCommand { get; }
+    public AsyncRelayCommand MuteCommand { get; }
+    public AsyncRelayCommand UnmuteCommand { get; }
+    public AsyncRelayCommand ApplyVolumeCommand { get; }
+    public RelayCommand BrowseExeCommand { get; }
+    public RelayCommand ClearLogsCommand { get; }
+    public RelayCommand OpenLogFolderCommand { get; }
+
+    public MainViewModel(AppLogger logger, SettingsStore settingsStore, DoubletakeCliService cli)
+    {
+        _logger = logger;
+        _settingsStore = settingsStore;
+        _cli = cli;
+
+        var saved = _settingsStore.Load();
+        _doubletakePath = _cli.ResolveDefaultExePath(saved.DoubletakeExePath);
+        _resolution = string.IsNullOrWhiteSpace(saved.Resolution) ? "max" : saved.Resolution;
+        _fps = saved.Fps > 0 ? saved.Fps : 30;
+        _noAudio = saved.NoAudio;
+        _debugLogging = saved.DebugLogging;
+
+        SeedDefaultDisplays(saved.DisplaySelector);
+
+        ToggleDaemonCommand = new AsyncRelayCommand(ToggleDaemonAsync, _logger, () => !IsBusy && (!IsDaemonRunning || _cli.OwnsDaemonProcess));
+        RefreshDisplaysCommand = new AsyncRelayCommand(RefreshDisplaysAsync, _logger, () => !IsBusy && IsFileValid);
+        DiscoverDevicesCommand = new AsyncRelayCommand(DiscoverDevicesAsync, _logger, () => !IsBusy && IsFileValid);
+        ConnectCommand = new AsyncRelayCommand(ConnectAsync, _logger, CanConnect);
+        DisconnectSelectedCommand = new AsyncRelayCommand(DisconnectSelectedAsync, _logger, () => !IsBusy && IsDaemonRunning && SelectedStream is not null);
+        DisconnectAllCommand = new AsyncRelayCommand(DisconnectAllAsync, _logger, () => !IsBusy && IsDaemonRunning && Streams.Count > 0);
+        MuteCommand = new AsyncRelayCommand(() => SetMuteAsync(true), _logger, () => !IsBusy && IsDaemonRunning && Streams.Count > 0);
+        UnmuteCommand = new AsyncRelayCommand(() => SetMuteAsync(false), _logger, () => !IsBusy && IsDaemonRunning && Streams.Count > 0);
+        ApplyVolumeCommand = new AsyncRelayCommand(ApplyVolumeAsync, _logger, () => !IsBusy && IsDaemonRunning && !string.IsNullOrWhiteSpace(ResolveVolumeTarget()));
+
+        BrowseExeCommand = new RelayCommand(BrowseExe);
+        ClearLogsCommand = new RelayCommand(() => _logger.ClearUiEntries());
+        OpenLogFolderCommand = new RelayCommand(OpenLogFolder);
+
+        _pollTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(2)
+        };
+        _pollTimer.Tick += async (_, _) => await PollStatusSafeAsync();
+    }
+
+    private bool IsFileValid => !string.IsNullOrWhiteSpace(DoubletakePath) && File.Exists(DoubletakePath);
+
+    public async Task InitializeAsync()
+    {
+        _logger.Info($"GUI 初始化开始: exe={DoubletakePath}");
+        _pollTimer.Start();
+
+        if (!IsFileValid)
+        {
+            StatusBanner = "未找到 doubletake.exe，请点击“浏览”选择可执行文件。";
+            return;
+        }
+
+        await EnsureDaemonAndLoadInitialDataAsync();
+    }
+
+    public async Task CleanupAsync()
+    {
+        _pollTimer.Stop();
+        _logger.Info("GUI 正在退出并清理后台资源...");
+        await _cli.StopOwnedDaemonAsync(DoubletakePath);
+    }
+
+    private async Task EnsureDaemonAndLoadInitialDataAsync()
+    {
+        IsBusy = true;
+        try
+        {
+            StatusBanner = "正在连接 doubletake daemon...";
+            var daemonResult = await _cli.EnsureDaemonRunningAsync(
+                DoubletakePath,
+                SelectedDisplay?.EffectiveSelector,
+                Resolution,
+                Fps,
+                NoAudio,
+                DebugLogging);
+
+            if (!daemonResult.Success)
+            {
+                IsDaemonRunning = false;
+                DaemonStateText = "未启动";
+                StatusBanner = $"Daemon 启动失败：{daemonResult.ErrorMessage}";
+                return;
+            }
+
+            IsDaemonRunning = true;
+            ApplyStatusResponse(daemonResult.Data);
+            await RefreshDisplaysInternalAsync();
+            await DiscoverDevicesInternalAsync();
+            StatusBanner = $"Daemon 已就绪（状态：{DaemonStateText}）。";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task ToggleDaemonAsync()
+    {
+        if (IsDaemonRunning)
+        {
+            if (!_cli.OwnsDaemonProcess)
+            {
+                StatusBanner = "当前 Daemon 非本 GUI 启动，请通过命令行管理。";
+                return;
+            }
+
+            IsBusy = true;
+            try
+            {
+                StatusBanner = "正在停止 Daemon...";
+                await _cli.StopOwnedDaemonAsync(DoubletakePath);
+                IsDaemonRunning = false;
+                DaemonStateText = "已停止";
+                Streams.Clear();
+                StatusBanner = "Daemon 已停止。";
+            }
+            finally
+            {
+                IsBusy = false;
+            }
+            return;
+        }
+
+        await EnsureDaemonAndLoadInitialDataAsync();
+    }
+
+    private async Task RefreshDisplaysAsync()
+    {
+        IsBusy = true;
+        try
+        {
+            if (!await EnsureDaemonReadyAsync())
+            {
+                return;
+            }
+            await RefreshDisplaysInternalAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task RefreshDisplaysInternalAsync()
+    {
+        var result = await _cli.GetDisplaysAsync(DoubletakePath);
+        if (!result.Success || result.Data is null)
+        {
+            StatusBanner = $"刷新显示器失败：{result.ErrorMessage}";
+            return;
+        }
+
+        var prevSelector = SelectedDisplay?.EffectiveSelector ?? string.Empty;
+        Displays.Clear();
+        Displays.Add(new CaptureDisplay { SelectorValue = string.Empty, CustomLabel = "默认（Daemon 配置 / 主屏）" });
+        Displays.Add(new CaptureDisplay { SelectorValue = "primary", CustomLabel = "主显示器 (primary)" });
+        Displays.Add(new CaptureDisplay { SelectorValue = "secondary", CustomLabel = "第一块副屏 (secondary)" });
+
+        foreach (var display in result.Data.Displays)
+        {
+            Displays.Add(display);
+        }
+
+        SelectedDisplay = Displays.FirstOrDefault(d =>
+            string.Equals(d.EffectiveSelector, prevSelector, StringComparison.OrdinalIgnoreCase))
+            ?? Displays.FirstOrDefault();
+
+        StatusBanner = $"已识别 {result.Data.Displays.Count} 块活动显示器。";
+    }
+
+    private async Task DiscoverDevicesAsync()
+    {
+        IsBusy = true;
+        try
+        {
+            if (!await EnsureDaemonReadyAsync())
+            {
+                return;
+            }
+            await DiscoverDevicesInternalAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task DiscoverDevicesInternalAsync()
+    {
+        StatusBanner = "正在扫描局域网 AirPlay 设备...";
+        var result = await _cli.DiscoverAsync(DoubletakePath);
+        if (!result.Success || result.Data is null)
+        {
+            StatusBanner = $"设备扫描失败：{result.ErrorMessage}";
+            return;
+        }
+
+        var prevIp = SelectedDevice?.Ip;
+        Devices.Clear();
+        foreach (var dev in result.Data.Devices)
+        {
+            Devices.Add(dev);
+        }
+
+        if (!string.IsNullOrWhiteSpace(prevIp))
+        {
+            SelectedDevice = Devices.FirstOrDefault(d => string.Equals(d.Ip, prevIp, StringComparison.OrdinalIgnoreCase));
+        }
+        if (SelectedDevice is null && Devices.Count > 0)
+        {
+            SelectedDevice = Devices[0];
+        }
+
+        StatusBanner = $"扫描完成，共发现 {Devices.Count} 台 AirPlay 设备。";
+    }
+
+    private bool CanConnect(object? _)
+    {
+        if (IsBusy || !IsFileValid)
+        {
+            return false;
+        }
+        return !string.IsNullOrWhiteSpace(ManualTargetIp) || SelectedDevice is not null;
+    }
+
+    private async Task ConnectAsync(object? _)
+    {
+        var manual = ManualTargetIp.Trim();
+        var target = !string.IsNullOrWhiteSpace(manual) ? manual : SelectedDevice?.Ip ?? string.Empty;
+        var deviceId = string.IsNullOrWhiteSpace(manual) ? SelectedDevice?.DeviceId : null;
+        var displaySelector = SelectedDisplay?.EffectiveSelector;
+
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            StatusBanner = "请先选择一台 AirPlay 设备或输入目标 IP。";
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            if (!await EnsureDaemonReadyAsync())
+            {
+                return;
+            }
+
+            _promptedPinTargets.Remove(target);
+            StatusBanner = $"正在连接 {target}（屏幕：{(string.IsNullOrWhiteSpace(displaySelector) ? "默认" : displaySelector)}）...";
+            var result = await _cli.ConnectAsync(DoubletakePath, target, displaySelector, deviceId, null);
+            if (!result.Success)
+            {
+                StatusBanner = $"连接失败：{result.ErrorMessage}";
+                return;
+            }
+
+            ApplyStatusResponse(result.Data);
+            StatusBanner = $"已向 {target} 发起投屏连接。";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task DisconnectSelectedAsync()
+    {
+        if (SelectedStream is null)
+        {
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            var target = SelectedStream.DeviceIp;
+            StatusBanner = $"正在断开 {SelectedStream.Device} ({target})...";
+            var result = await _cli.DisconnectAsync(DoubletakePath, target);
+            StatusBanner = result.Success ? $"已断开 {target}。" : $"断开失败：{result.ErrorMessage}";
+            if (result.Data is not null)
+            {
+                ApplyStatusResponse(result.Data);
+            }
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task DisconnectAllAsync()
+    {
+        IsBusy = true;
+        try
+        {
+            StatusBanner = "正在断开全部投屏会话...";
+            var result = await _cli.DisconnectAsync(DoubletakePath, null);
+            StatusBanner = result.Success ? "已断开全部投屏会话。" : $"断开失败：{result.ErrorMessage}";
+            if (result.Data is not null)
+            {
+                ApplyStatusResponse(result.Data);
+            }
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task SetMuteAsync(bool mute)
+    {
+        var target = SelectedStream?.DeviceIp;
+        IsBusy = true;
+        try
+        {
+            var result = mute
+                ? await _cli.MuteAsync(DoubletakePath, target)
+                : await _cli.UnmuteAsync(DoubletakePath, target);
+
+            StatusBanner = result.Success
+                ? (mute ? "已发送静音命令。" : "已发送取消静音命令。")
+                : $"音频控制失败：{result.ErrorMessage}";
+
+            if (result.Data is not null)
+            {
+                ApplyStatusResponse(result.Data);
+            }
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private async Task ApplyVolumeAsync()
+    {
+        var target = ResolveVolumeTarget();
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            StatusBanner = "请先选择要调整音量的活动会话。";
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            var result = await _cli.SetVolumeAsync(DoubletakePath, target, VolumeDb);
+            StatusBanner = result.Success
+                ? $"已设置 {target} 音量为 {VolumeDb:0.0} dB。"
+                : $"音量调节失败：{result.ErrorMessage}";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private string? ResolveVolumeTarget()
+        => SelectedStream?.DeviceIp ?? Streams.FirstOrDefault()?.DeviceIp;
+
+    private async Task<bool> EnsureDaemonReadyAsync()
+    {
+        if (!IsFileValid)
+        {
+            StatusBanner = "doubletake.exe 路径无效，请先选择。";
+            return false;
+        }
+
+        if (IsDaemonRunning)
+        {
+            return true;
+        }
+
+        var res = await _cli.EnsureDaemonRunningAsync(
+            DoubletakePath,
+            SelectedDisplay?.EffectiveSelector,
+            Resolution,
+            Fps,
+            NoAudio,
+            DebugLogging);
+
+        IsDaemonRunning = res.Success && res.Data is { Ok: true };
+        if (!IsDaemonRunning)
+        {
+            StatusBanner = $"Daemon 未就绪：{res.ErrorMessage}";
+        }
+        return IsDaemonRunning;
+    }
+
+    private async Task PollStatusSafeAsync()
+    {
+        if (!IsFileValid || !await _pollSemaphore.WaitAsync(0))
+        {
+            return;
+        }
+
+        try
+        {
+            var result = await _cli.GetStatusAsync(DoubletakePath);
+            if (!result.Success || result.Data is null)
+            {
+                if (IsDaemonRunning)
+                {
+                    _logger.Warn($"轮询 status 失败，Daemon 可能已退出: {result.ErrorMessage}");
+                }
+                IsDaemonRunning = false;
+                DaemonStateText = "未连接";
+                Streams.Clear();
+                return;
+            }
+
+            IsDaemonRunning = true;
+            ApplyStatusResponse(result.Data);
+            await CheckAndPromptCredentialAsync(result.Data);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("状态轮询发生异常", ex);
+        }
+        finally
+        {
+            _pollSemaphore.Release();
+        }
+    }
+
+    private void ApplyStatusResponse(DaemonResponse? resp)
+    {
+        if (resp is null)
+        {
+            return;
+        }
+
+        DaemonStateText = resp.State switch
+        {
+            "idle" => "空闲",
+            "discovering" => "扫描中",
+            "connecting" => "连接中",
+            "streaming" => "投屏中",
+            "pin_required" => "等待认证",
+            _ => string.IsNullOrWhiteSpace(resp.State) ? "未知" : resp.State
+        };
+
+        var prevSelectedIp = SelectedStream?.DeviceIp;
+        Streams.Clear();
+        foreach (var stream in resp.Streams)
+        {
+            Streams.Add(stream);
+        }
+
+        if (!string.IsNullOrWhiteSpace(prevSelectedIp))
+        {
+            SelectedStream = Streams.FirstOrDefault(s =>
+                string.Equals(s.DeviceIp, prevSelectedIp, StringComparison.OrdinalIgnoreCase));
+        }
+        if (SelectedStream is null && Streams.Count > 0)
+        {
+            SelectedStream = Streams[0];
+        }
+
+        if (resp.VolumeDb.HasValue)
+        {
+            VolumeDb = resp.VolumeDb.Value;
+        }
+
+        RefreshCommandStates();
+    }
+
+    private async Task CheckAndPromptCredentialAsync(DaemonResponse resp)
+    {
+        if (CredentialRequested is null)
+        {
+            return;
+        }
+
+        var waitingStream = resp.Streams.FirstOrDefault(s =>
+            string.Equals(s.State, "pin_required", StringComparison.OrdinalIgnoreCase));
+
+        var needsPrompt = string.Equals(resp.State, "pin_required", StringComparison.OrdinalIgnoreCase)
+            || resp.NeedsPin
+            || resp.NeedsCredential
+            || waitingStream is not null;
+
+        if (!needsPrompt)
+        {
+            _promptedPinTargets.Clear();
+            return;
+        }
+
+        var targetIp = waitingStream?.DeviceIp ?? resp.DeviceIp ?? "default";
+        if (_promptedPinTargets.Contains(targetIp))
+        {
+            return;
+        }
+
+        _promptedPinTargets.Add(targetIp);
+        var request = new CredentialPromptRequest
+        {
+            TargetLabel = waitingStream?.Device ?? resp.Device ?? targetIp,
+            TargetIp = targetIp,
+            CredentialKind = waitingStream?.CredentialKind ?? resp.CredentialKind ?? "pin"
+        };
+
+        _logger.Info($"检测到设备需要认证: target={request.TargetIp}, kind={request.CredentialKind}");
+        var secret = await CredentialRequested.Invoke(request);
+        if (string.IsNullOrWhiteSpace(secret))
+        {
+            _logger.Info($"用户取消了认证输入: target={request.TargetIp}");
+            return;
+        }
+
+        var pinResult = resp.Streams.Count(s => string.Equals(s.State, "pin_required", StringComparison.OrdinalIgnoreCase)) > 1
+            && !string.IsNullOrWhiteSpace(waitingStream?.DeviceIp)
+            ? await _cli.ConnectAsync(DoubletakePath, waitingStream!.DeviceIp, null, null, secret)
+            : await _cli.SubmitPinAsync(DoubletakePath, secret);
+
+        StatusBanner = pinResult.Success
+            ? "已提交配对凭据，正在继续连接..."
+            : $"认证提交失败：{pinResult.ErrorMessage}";
+    }
+
+    private void BrowseExe()
+    {
+        var picked = BrowseExeRequested?.Invoke();
+        if (!string.IsNullOrWhiteSpace(picked))
+        {
+            DoubletakePath = picked;
+            _logger.Info($"用户选择 doubletake.exe: {picked}");
+            StatusBanner = $"已选择可执行文件：{picked}";
+        }
+    }
+
+    private void OpenLogFolder()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = _logger.LogDirectory,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("打开日志目录失败", ex);
+        }
+    }
+
+    private void SeedDefaultDisplays(string savedSelector)
+    {
+        Displays.Add(new CaptureDisplay { SelectorValue = string.Empty, CustomLabel = "默认（Daemon 配置 / 主屏）" });
+        Displays.Add(new CaptureDisplay { SelectorValue = "primary", CustomLabel = "主显示器 (primary)" });
+        Displays.Add(new CaptureDisplay { SelectorValue = "secondary", CustomLabel = "第一块副屏 (secondary)" });
+
+        SelectedDisplay = Displays.FirstOrDefault(d =>
+            string.Equals(d.EffectiveSelector, savedSelector, StringComparison.OrdinalIgnoreCase))
+            ?? Displays[0];
+    }
+
+    private void SaveSettings()
+    {
+        _settingsStore.Save(new GuiSettings
+        {
+            DoubletakeExePath = DoubletakePath,
+            DisplaySelector = SelectedDisplay?.EffectiveSelector ?? string.Empty,
+            Resolution = Resolution,
+            Fps = Fps,
+            NoAudio = NoAudio,
+            DebugLogging = DebugLogging
+        });
+    }
+
+    private void RefreshCommandStates()
+    {
+        ToggleDaemonCommand?.RaiseCanExecuteChanged();
+        RefreshDisplaysCommand?.RaiseCanExecuteChanged();
+        DiscoverDevicesCommand?.RaiseCanExecuteChanged();
+        ConnectCommand?.RaiseCanExecuteChanged();
+        DisconnectSelectedCommand?.RaiseCanExecuteChanged();
+        DisconnectAllCommand?.RaiseCanExecuteChanged();
+        MuteCommand?.RaiseCanExecuteChanged();
+        UnmuteCommand?.RaiseCanExecuteChanged();
+        ApplyVolumeCommand?.RaiseCanExecuteChanged();
+    }
+}
