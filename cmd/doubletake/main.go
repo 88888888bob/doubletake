@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -144,10 +145,30 @@ func main() {
 	socketPath := flag.String("socket", daemon.DefaultSocketPath(), "Unix socket path for daemon control interface")
 	x11WindowID := flag.String("x11-window-id", "", "X11 window id to capture, decimal or 0xhex")
 	x11WindowName := flag.String("x11-window-name", "", "X11 window name to capture; prefer -x11-window-id")
+	display := flag.String("display", "", "Target display to capture: primary, secondary, 1-based index, ID, or name")
+	listDisplays := flag.Bool("list-displays", false, "List active local displays and exit")
+	listDevices := flag.Bool("list-devices", false, "Discover AirPlay receivers on the network and exit")
+	discoverTimeout := flag.Duration("discover-timeout", 3*time.Second, "Discovery scan duration for -list-devices")
+	jsonOutput := flag.Bool("json", false, "Output machine-readable JSON for -list-displays or -list-devices")
 	noCursor := flag.Bool("no-cursor", false, "Don't show the mouse cursor in the captured video")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("doubletake %s\n", version.String())
+		return
+	}
+	if *listDisplays && *listDevices {
+		log.Fatal("-list-displays and -list-devices cannot be used together")
+	}
+	if *listDisplays {
+		if err := runListDisplays(*jsonOutput); err != nil {
+			log.Fatalf("list displays: %v", err)
+		}
+		return
+	}
+	if *listDevices {
+		if err := runListDevices(*discoverTimeout, *jsonOutput); err != nil {
+			log.Fatalf("list devices: %v", err)
+		}
 		return
 	}
 	if *noVideo && *noAudio {
@@ -160,8 +181,8 @@ func main() {
 		if *daemonize {
 			log.Fatal("use doubletake ctl play SOURCE [target] with daemon mode")
 		}
-		if *noVideo || *testMode || *x11WindowID != "" || *x11WindowName != "" {
-			log.Fatal("-video-source requires video and cannot be combined with -test or an X11 window selector")
+		if *noVideo || *testMode || *x11WindowID != "" || *x11WindowName != "" || *display != "" {
+			log.Fatal("-video-source requires video and cannot be combined with -test, -display, or an X11 window selector")
 		}
 		if *videoSource == "-" {
 			if *target == "" {
@@ -237,6 +258,7 @@ func main() {
 			NoVideo:      *noVideo,
 			AudioSource:  airplay.AudioSource(*audioSource),
 			ShowCursor:   !*noCursor,
+			Display:      *display,
 			Code:         credential,
 		})
 		return
@@ -596,6 +618,7 @@ func main() {
 		MediaSource:   *videoSource,
 		X11WindowID:   xid,
 		X11WindowName: *x11WindowName,
+		Display:       *display,
 		ShowCursor:    !*noCursor,
 	}
 	if *testMode {
@@ -1029,6 +1052,76 @@ func runDaemon(cfg daemon.Config) {
 	if err := d.Run(ctx); err != nil {
 		log.Fatalf("[daemon] %v", err)
 	}
+}
+
+func runListDisplays(asJSON bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	displays, err := airplay.ListDisplays(ctx)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(displays)
+	}
+	for _, d := range displays {
+		primaryTag := ""
+		if d.Primary {
+			primaryTag = " [primary]"
+		}
+		fmt.Printf("[%d] %s (%s) %dx%d+%d+%d%s\n", d.Index, d.ID, d.Name, d.Width, d.Height, d.X, d.Y, primaryTag)
+	}
+	return nil
+}
+
+func runListDevices(timeout time.Duration, asJSON bool) error {
+	if timeout <= 0 {
+		return fmt.Errorf("-discover-timeout must be positive")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	devices, err := airplay.DiscoverAirPlayDevices(ctx)
+	if err != nil {
+		return err
+	}
+	infos := make([]daemon.DeviceInfo, len(devices))
+	for i, d := range devices {
+		port := d.Port
+		if d.UsesAudioOnly() && d.AudioOnlyPort() != 0 {
+			port = d.AudioOnlyPort()
+		}
+		infos[i] = daemon.DeviceInfo{
+			Name:      d.Name,
+			Model:     d.Model,
+			IP:        d.IP,
+			Port:      port,
+			DeviceID:  d.DeviceID,
+			AudioOnly: d.UsesAudioOnly(),
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(infos)
+	}
+	if len(infos) == 0 {
+		fmt.Println("no AirPlay receivers found")
+		return nil
+	}
+	for i, d := range infos {
+		audioTag := ""
+		if d.AudioOnly {
+			audioTag = " [audio-only]"
+		}
+		model := d.Model
+		if model == "" {
+			model = "AirPlay"
+		}
+		fmt.Printf("[%d] %s (%s) - %s:%d (id=%s)%s\n", i+1, d.Name, model, d.IP, d.Port, d.DeviceID, audioTag)
+	}
+	return nil
 }
 
 func newCredentialStore(backend, filePath string) (*airplay.CredentialStore, error) {

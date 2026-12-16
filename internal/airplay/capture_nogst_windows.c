@@ -31,6 +31,7 @@ typedef struct DTWinVideo {
     BOOL test;
     BOOL cursor;
     int width, height, fps;
+    int src_x, src_y, src_w, src_h;
     HDC screen, target;
     HBITMAP bitmap;
     HGDIOBJ previous;
@@ -97,7 +98,7 @@ static HRESULT dt_win_media_type(DTWinVideo *video, BOOL output, int bitrate) {
 }
 
 DTWinVideo *dt_win_video_open(int width, int height, int fps, int bitrate,
-        int test, int cursor, int gop, int32_t *status) {
+        int test, int cursor, int gop, int src_x, int src_y, int src_w, int src_h, int32_t *status) {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
         *status = hr;
@@ -114,6 +115,10 @@ DTWinVideo *dt_win_video_open(int width, int height, int fps, int bitrate,
     video->fps = fps;
     video->test = test;
     video->cursor = cursor;
+    video->src_x = src_x;
+    video->src_y = src_y;
+    video->src_w = src_w;
+    video->src_h = src_h;
     hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     if (FAILED(hr)) goto fail;
     video->mf_started = TRUE;
@@ -168,7 +173,14 @@ fail:
 }
 
 static BOOL dt_win_screen(DTWinVideo *video) {
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    int sx = video->src_x, sy = video->src_y;
+    int sw = video->src_w, sh = video->src_h;
+    if (sw <= 0 || sh <= 0) {
+        sx = 0;
+        sy = 0;
+        sw = GetSystemMetrics(SM_CXSCREEN);
+        sh = GetSystemMetrics(SM_CYSCREEN);
+    }
     if (sw <= 0 || sh <= 0) return FALSE;
     int w = video->width, h = video->height;
     if (w * sh > h * sw) w = h * sw / sh;
@@ -177,17 +189,20 @@ static BOOL dt_win_screen(DTWinVideo *video) {
     if (x || y) PatBlt(video->target, 0, 0, video->width, video->height, BLACKNESS);
     // CAPTUREBLT can disturb the local pointer on virtual display drivers.
     // Copy the desktop normally and draw the cursor only into our own bitmap.
-    if (!StretchBlt(video->target, x, y, w, h, video->screen, 0, 0, sw, sh, SRCCOPY)) return FALSE;
+    if (!StretchBlt(video->target, x, y, w, h, video->screen, sx, sy, sw, sh, SRCCOPY)) return FALSE;
     CURSORINFO cursor = { .cbSize = sizeof(cursor) };
-    if (video->cursor && GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) &&
-        cursor.ptScreenPos.x >= 0 && cursor.ptScreenPos.x < sw && cursor.ptScreenPos.y >= 0 && cursor.ptScreenPos.y < sh) {
-        ICONINFO icon;
-        if (GetIconInfo(cursor.hCursor, &icon)) {
-            DrawIconEx(video->target, x + cursor.ptScreenPos.x * w / sw - (int)icon.xHotspot,
-                y + cursor.ptScreenPos.y * h / sh - (int)icon.yHotspot, cursor.hCursor,
-                0, 0, 0, NULL, DI_NORMAL);
-            if (icon.hbmMask) DeleteObject(icon.hbmMask);
-            if (icon.hbmColor) DeleteObject(icon.hbmColor);
+    if (video->cursor && GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING)) {
+        int cx = cursor.ptScreenPos.x - sx;
+        int cy = cursor.ptScreenPos.y - sy;
+        if (cx >= 0 && cx < sw && cy >= 0 && cy < sh) {
+            ICONINFO icon;
+            if (GetIconInfo(cursor.hCursor, &icon)) {
+                DrawIconEx(video->target, x + cx * w / sw - (int)icon.xHotspot,
+                    y + cy * h / sh - (int)icon.yHotspot, cursor.hCursor,
+                    0, 0, 0, NULL, DI_NORMAL);
+                if (icon.hbmMask) DeleteObject(icon.hbmMask);
+                if (icon.hbmColor) DeleteObject(icon.hbmColor);
+            }
         }
     }
     GdiFlush();

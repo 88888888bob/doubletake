@@ -202,3 +202,50 @@ func TestValidatePortRange(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleDisplaysAndConnectDisplaySelection(t *testing.T) {
+	d := &Daemon{
+		cfg:     Config{Display: "secondary"},
+		streams: make(map[string]*activeStream),
+	}
+
+	// Play rejects explicit Display selection.
+	playResp := d.handleRequest(Request{Cmd: "play", MediaSource: "missing.mp4", Display: "2"})
+	if playResp.OK || !strings.Contains(playResp.Error, "display selection") {
+		t.Fatalf("play with display response = %+v, want display selection error", playResp)
+	}
+
+	// Key separation by display.
+	primaryA := normalizedVideoCaptureKeyForDisplay(1920, 1080, "", airplay.VideoCodecH264)
+	primaryB := normalizedVideoCaptureKeyForDisplay(1920, 1080, "PRIMARY", airplay.VideoCodecH264)
+	secondary := normalizedVideoCaptureKeyForDisplay(1920, 1080, "secondary", airplay.VideoCodecH264)
+	if primaryA != primaryB {
+		t.Fatalf("empty and PRIMARY display keys differed: %+v vs %+v", primaryA, primaryB)
+	}
+	if primaryA == secondary {
+		t.Fatalf("primary and secondary capture keys collided: %+v", primaryA)
+	}
+
+	// Status exposes per-stream and daemon-default display.
+	d.streams["192.0.2.10"] = &activeStream{
+		deviceIP: "192.0.2.10",
+		state:    StateConnecting,
+		display:  "2",
+	}
+	status := d.handleStatus()
+	if status.Display != "secondary" {
+		t.Fatalf("status default display = %q, want %q", status.Display, "secondary")
+	}
+	if len(status.Streams) != 1 || status.Streams[0].Display != "2" {
+		t.Fatalf("status streams = %+v, want single stream with display \"2\"", status.Streams)
+	}
+
+	// Displays command returns daemon's configured display and either displays or a clean error on headless runners.
+	dispResp := d.handleRequest(Request{Cmd: "displays"})
+	if dispResp.Display != "secondary" {
+		t.Fatalf("displays response default display = %q, want %q", dispResp.Display, "secondary")
+	}
+	if dispResp.OK && len(dispResp.Displays) == 0 {
+		t.Fatalf("displays response returned OK with zero displays")
+	}
+}

@@ -42,7 +42,7 @@ API_AVAILABLE(macos(13.0))
 - (instancetype)initAudio:(BOOL)audio;
 - (OSStatus)configureEncoder:(CMVideoCodecType)codec width:(int)width height:(int)height
     fps:(int)fps bitrate:(int)bitrate useHardware:(BOOL)useHardware;
-- (void)startDisplay:(BOOL)cursor;
+- (void)startDisplay:(BOOL)cursor displayID:(uint32_t)displayID;
 - (void)startPattern;
 - (void)startIdleTimer;
 - (void)shutdown;
@@ -117,22 +117,23 @@ static void DTOnEncoded(void *context, void *frame, OSStatus status,
     return noErr;
 }
 
-- (void)startDisplay:(BOOL)cursor {
+- (void)startDisplay:(BOOL)cursor displayID:(uint32_t)displayID {
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
         completionHandler:^(SCShareableContent *content, NSError *error) {
         if (error) {
             [self fail:error.localizedDescription];
             return;
         }
+        CGDirectDisplayID targetID = displayID ? (CGDirectDisplayID)displayID : CGMainDisplayID();
         SCDisplay *display = nil;
         for (SCDisplay *candidate in content.displays) {
-            if (candidate.displayID == CGMainDisplayID()) {
+            if (candidate.displayID == targetID) {
                 display = candidate;
                 break;
             }
         }
         if (!display) {
-            [self fail:@"the main display is unavailable"];
+            [self fail:[NSString stringWithFormat:@"display %u is unavailable", (unsigned int)targetID]];
             return;
         }
 
@@ -482,7 +483,7 @@ static void DTOnEncoded(void *context, void *frame, OSStatus status,
 @end
 
 void *dt_mac_open(int audio, int test, int width, int height, int fps, int bitrate,
-        int hevc, int hardware, int cursor, int *using_hardware, char **message) {
+        int hevc, int hardware, int cursor, uint32_t display_id, int *using_hardware, char **message) {
     @autoreleasepool {
         if (@available(macOS 13.0, *)) {
             DTMacCapture *capture = [[DTMacCapture alloc] initAudio:audio];
@@ -497,7 +498,7 @@ void *dt_mac_open(int audio, int test, int width, int height, int fps, int bitra
                 *using_hardware = capture.hardware;
             }
             if (test) [capture startPattern];
-            else [capture startDisplay:cursor];
+            else [capture startDisplay:cursor displayID:display_id];
             return (__bridge_retained void *)capture;
         }
         *message = strdup("native capture requires macOS 13 or later");
@@ -544,8 +545,8 @@ void dt_mac_keyframe(void *handle) {
     if (@available(macOS 13.0, *)) [(__bridge DTMacCapture *)handle requestKeyFrame];
 }
 
-int dt_mac_dimensions(int *width, int *height) {
-    CGDirectDisplayID display = CGMainDisplayID();
+int dt_mac_dimensions(uint32_t display_id, int *width, int *height) {
+    CGDirectDisplayID display = display_id ? (CGDirectDisplayID)display_id : CGMainDisplayID();
     *width = (int)CGDisplayPixelsWide(display);
     *height = (int)CGDisplayPixelsHigh(display);
     return *width > 0 && *height > 0;

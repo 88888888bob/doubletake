@@ -8,7 +8,7 @@ package airplay
 #include <stdint.h>
 #include <stdlib.h>
 void *dt_mac_open(int audio, int test, int width, int height, int fps, int bitrate,
-	int hevc, int hardware, int cursor, int *using_hardware, char **message);
+	int hevc, int hardware, int cursor, uint32_t display_id, int *using_hardware, char **message);
 int dt_mac_pull(void *handle, void **data, size_t *length, int64_t *age, char **message);
 void dt_mac_retain(void *handle);
 void dt_mac_release(void *handle);
@@ -16,7 +16,7 @@ void dt_mac_shutdown(void *handle);
 int dt_mac_bitrate(void *handle, int bitrate);
 void dt_mac_fps(void *handle, int fps);
 void dt_mac_keyframe(void *handle);
-int dt_mac_dimensions(int *width, int *height);
+int dt_mac_dimensions(uint32_t display_id, int *width, int *height);
 */
 import "C"
 
@@ -24,6 +24,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
+	"strconv"
 	"sync"
 	"time"
 	"unsafe"
@@ -32,7 +34,7 @@ import (
 func init() {
 	openNativeVideo = startMacVideo
 	openNativeMonitor = func(context.Context) (nativePCMInput, error) {
-		stream, _, err := openMacCapture(CaptureConfig{}, true, false, nil)
+		stream, _, err := openMacCapture(CaptureConfig{}, true, false, 0, nil)
 		if err != nil {
 			return nativePCMInput{}, err
 		}
@@ -53,12 +55,12 @@ func macBool(v bool) C.int {
 	return 0
 }
 
-func openMacCapture(cfg CaptureConfig, audio, test bool, cancel context.CancelFunc) (*macCapture, bool, error) {
+func openMacCapture(cfg CaptureConfig, audio, test bool, displayID uint32, cancel context.CancelFunc) (*macCapture, bool, error) {
 	var hardware C.int
 	var message *C.char
 	handle := C.dt_mac_open(macBool(audio), macBool(test), C.int(cfg.MaxWidth), C.int(cfg.MaxHeight),
 		C.int(cfg.FPS), C.int(captureBitrateKbps(cfg)*1000), macBool(cfg.VideoCodec == VideoCodecHEVC),
-		macBool(cfg.HWAccel != "none"), macBool(cfg.ShowCursor), &hardware, &message)
+		macBool(cfg.HWAccel != "none"), macBool(cfg.ShowCursor), C.uint32_t(displayID), &hardware, &message)
 	if message != nil {
 		defer C.free(unsafe.Pointer(message))
 	}
@@ -78,10 +80,27 @@ func startMacVideo(startup, lifetime context.Context, cfg CaptureConfig, test bo
 	if cfg.FPS > 240 {
 		return nil, fmt.Errorf("native capture supports up to 240 fps")
 	}
+	var displayID uint32
+	if !test && cfg.Display != "" {
+		displays, err := ListDisplays(startup)
+		if err != nil {
+			return nil, fmt.Errorf("enumerate displays: %w", err)
+		}
+		selected, err := ResolveDisplay(displays, cfg.Display)
+		if err != nil {
+			return nil, err
+		}
+		parsedID, parseErr := strconv.ParseUint(selected.ID, 10, 32)
+		if parseErr != nil {
+			return nil, fmt.Errorf("invalid macOS display ID %q: %w", selected.ID, parseErr)
+		}
+		displayID = uint32(parsedID)
+		log.Printf("[CAPTURE] selected macOS display #%d %q (ID %d) %dx%d", selected.Index, selected.Name, displayID, selected.Width, selected.Height)
+	}
 	if cfg.MaxWidth <= 0 || cfg.MaxHeight <= 0 {
 		width, height := C.int(testCaptureWidth), C.int(testCaptureHeight)
-		if !test && C.dt_mac_dimensions(&width, &height) == 0 {
-			return nil, fmt.Errorf("could not detect the main macOS display size")
+		if !test && C.dt_mac_dimensions(C.uint32_t(displayID), &width, &height) == 0 {
+			return nil, fmt.Errorf("could not detect the selected macOS display size")
 		}
 		cfg.MaxWidth, cfg.MaxHeight = int(width), int(height)
 	}
@@ -95,7 +114,7 @@ func startMacVideo(startup, lifetime context.Context, cfg CaptureConfig, test bo
 		return nil, fmt.Errorf("bitrate is outside the VideoToolbox range")
 	}
 	ctx, cancel := context.WithCancel(lifetime)
-	stream, hardware, err := openMacCapture(cfg, false, test, cancel)
+	stream, hardware, err := openMacCapture(cfg, false, test, displayID, cancel)
 	if err != nil {
 		cancel()
 		return nil, err

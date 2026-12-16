@@ -3,29 +3,47 @@ package airplay
 import (
 	"context"
 	"fmt"
+	"log"
 	"runtime"
 	"strconv"
 )
 
-func nativeDesktopSource(platform string, cursor bool) gstStage {
+func nativeDesktopSource(platform string, cursor bool, displayIndex int) gstStage {
 	switch platform {
 	case "darwin":
 		return gstStage{"avfvideosrc", "capture-screen=true", "capture-screen-cursor=" + strconv.FormatBool(cursor)}
 	case "windows":
-		return gstStage{"d3d11screencapturesrc", "show-cursor=" + strconv.FormatBool(cursor)}
+		stage := gstStage{"d3d11screencapturesrc", "show-cursor=" + strconv.FormatBool(cursor)}
+		if displayIndex > 0 {
+			stage = append(stage, "monitor-index="+strconv.Itoa(displayIndex-1))
+		}
+		return stage
 	default:
 		return nil
 	}
 }
 
 func startNativeDesktopCapture(startup, lifetime context.Context, cfg CaptureConfig, encoder encoderResult, timestamped bool) (*ScreenCapture, error) {
+	displayIndex := 0
+	if cfg.Display != "" {
+		displays, err := ListDisplays(startup)
+		if err != nil {
+			return nil, fmt.Errorf("enumerate displays: %w", err)
+		}
+		selected, err := ResolveDisplay(displays, cfg.Display)
+		if err != nil {
+			return nil, err
+		}
+		displayIndex = selected.Index
+		log.Printf("[CAPTURE] selected desktop display #%d %q (%s)", selected.Index, selected.Name, selected.ID)
+	}
 	ctx, cancel := context.WithCancel(lifetime)
 	fps := cfg.FPS
 	if fps <= 0 {
 		fps = 30
 	}
 	stages := []gstStage{{"videorate", "drop-only=true", "max-rate=" + strconv.Itoa(fps)}, lowLatencyVideoQueueStage()}
-	args := buildGstVideoPipeline(nativeDesktopSource(runtime.GOOS, cfg.ShowCursor), stages, nil, encoder, cfg.MaxWidth, cfg.MaxHeight, timestamped)
+	args := buildGstVideoPipeline(nativeDesktopSource(runtime.GOOS, cfg.ShowCursor, displayIndex), stages, nil, encoder, cfg.MaxWidth, cfg.MaxHeight, timestamped)
 	pipeline, err := launchGStreamerPipeline(ctx, args, encoder, nil)
 	if err != nil {
 		cancel()

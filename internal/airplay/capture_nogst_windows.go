@@ -8,7 +8,7 @@ package airplay
 typedef struct DTWinVideo DTWinVideo;
 void dt_win_dimensions(int *width, int *height);
 DTWinVideo *dt_win_video_open(int width, int height, int fps, int bitrate,
-	int test, int cursor, int gop, int32_t *status);
+	int test, int cursor, int gop, int src_x, int src_y, int src_w, int src_h, int32_t *status);
 void dt_win_video_close(DTWinVideo *video);
 int32_t dt_win_video_input(DTWinVideo *video, int64_t pts, int64_t duration, int number);
 int32_t dt_win_video_output(DTWinVideo *video, const void **data, uint32_t *size, int64_t *pts,
@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"runtime"
 	"time"
 	"unsafe"
@@ -60,12 +61,34 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
 	if cfg.FPS > 240 {
 		return nil, fmt.Errorf("native capture supports up to 240 fps")
 	}
-	if cfg.MaxWidth <= 0 || cfg.MaxHeight <= 0 {
-		w, h := C.int(testCaptureWidth), C.int(testCaptureHeight)
-		if !test {
-			C.dt_win_dimensions(&w, &h)
+	var srcX, srcY, srcW, srcH int
+	if !test {
+		displays, err := ListDisplays(startup)
+		if err != nil {
+			if cfg.Display != "" {
+				return nil, fmt.Errorf("enumerate displays: %w", err)
+			}
+			log.Printf("[CAPTURE] warning: display enumeration failed (%v); using primary screen metrics", err)
+		} else {
+			selected, err := ResolveDisplay(displays, cfg.Display)
+			if err != nil {
+				return nil, err
+			}
+			srcX, srcY, srcW, srcH = selected.X, selected.Y, selected.Width, selected.Height
+			log.Printf("[CAPTURE] selected Windows display #%d %q (%s) at (%d,%d) %dx%d",
+				selected.Index, selected.Name, selected.ID, srcX, srcY, srcW, srcH)
 		}
-		cfg.MaxWidth, cfg.MaxHeight = int(w), int(h)
+	}
+	if cfg.MaxWidth <= 0 || cfg.MaxHeight <= 0 {
+		if srcW > 0 && srcH > 0 {
+			cfg.MaxWidth, cfg.MaxHeight = srcW, srcH
+		} else {
+			w, h := C.int(testCaptureWidth), C.int(testCaptureHeight)
+			if !test {
+				C.dt_win_dimensions(&w, &h)
+			}
+			cfg.MaxWidth, cfg.MaxHeight = int(w), int(h)
+		}
 	}
 	cfg.MaxWidth, cfg.MaxHeight = cfg.MaxWidth&^1, cfg.MaxHeight&^1
 	if cfg.MaxWidth < 16 || cfg.MaxHeight < 16 || cfg.MaxWidth > 4096 || cfg.MaxHeight > 4096 {
@@ -81,7 +104,7 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
 		frames: make(chan VideoAccessUnit, 8), done: make(chan struct{}),
 	}
 	started := make(chan error, 1)
-	go source.run(cfg, test, bitrate, started)
+	go source.run(cfg, test, bitrate, srcX, srcY, srcW, srcH, started)
 	probe, done := context.WithTimeout(startup, captureStartupProbeTimeout(cfg.FPS))
 	defer done()
 	select {
@@ -109,7 +132,7 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
 	return capture, nil
 }
 
-func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate int, started chan<- error) {
+func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate, srcX, srcY, srcW, srcH int, started chan<- error) {
 	defer close(s.done)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -117,7 +140,8 @@ func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate int, started ch
 	fps := cfg.FPS
 	var status C.int32_t
 	encoder := C.dt_win_video_open(C.int(cfg.MaxWidth), C.int(cfg.MaxHeight), C.int(fps), C.int(bitrate*1000),
-		winBool(test), winBool(cfg.ShowCursor), C.int(keyframeIntervalFrames(fps)), &status)
+		winBool(test), winBool(cfg.ShowCursor), C.int(keyframeIntervalFrames(fps)),
+		C.int(srcX), C.int(srcY), C.int(srcW), C.int(srcH), &status)
 	if encoder == nil {
 		started <- fmt.Errorf("start Media Foundation H.264 encoder: HRESULT 0x%08x", uint32(status))
 		return

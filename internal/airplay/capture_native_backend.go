@@ -22,6 +22,15 @@ func prepareNativeVideo(ctx context.Context, cfg CaptureConfig, test bool) (*Cap
 	if runtime.GOOS == "windows" && cfg.VideoCodec == VideoCodecHEVC {
 		return nil, fmt.Errorf("native Windows capture supports H.264")
 	}
+	if !test && cfg.Display != "" {
+		displays, err := ListDisplays(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("enumerate displays: %w", err)
+		}
+		if _, err := ResolveDisplay(displays, cfg.Display); err != nil {
+			return nil, err
+		}
+	}
 	kind := capturePreparationNativeDesktop
 	if test {
 		kind = capturePreparationTest

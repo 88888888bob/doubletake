@@ -39,9 +39,20 @@ func (c *Client) Devices() (*daemon.Response, error) {
 	return c.send(daemon.Request{Cmd: "devices"})
 }
 
+// Displays returns active local displays reported by the daemon host.
+func (c *Client) Displays() (*daemon.Response, error) {
+	return c.send(daemon.Request{Cmd: "displays"})
+}
+
 // Connect starts mirroring to the specified target (or first discovered device if empty).
 func (c *Client) Connect(target string, port int, pin string) (*daemon.Response, error) {
 	return c.send(daemon.Request{Cmd: "connect", Target: target, Port: port, Pin: pin})
+}
+
+// ConnectWithOptions starts mirroring with full request options such as Display and DeviceID.
+func (c *Client) ConnectWithOptions(req daemon.Request) (*daemon.Response, error) {
+	req.Cmd = "connect"
+	return c.send(req)
 }
 
 // Play streams a local file or HTTP(S) URL to the specified target or first free display.

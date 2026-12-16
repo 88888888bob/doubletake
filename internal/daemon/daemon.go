@@ -51,6 +51,7 @@ type Request struct {
 	// is used.
 	DeviceID    string   `json:"device_id,omitempty"`
 	MediaSource string   `json:"media_source,omitempty"`
+	Display     string   `json:"display,omitempty"`
 	VolumeDB    *float64 `json:"volume_db,omitempty"`
 }
 
@@ -81,6 +82,7 @@ type StreamInfo struct {
 	RateControlReceivers   int                 `json:"rate_control_receivers,omitempty"`
 	Source                 *airplay.SourceInfo `json:"source,omitempty"`
 	MediaSource            string              `json:"media_source,omitempty"`
+	Display                string              `json:"display,omitempty"`
 }
 
 // Response is returned to the caller for every request.
@@ -100,9 +102,11 @@ type Response struct {
 	NeedsPIN        bool           `json:"needs_pin,omitempty"`
 	NeedsCredential bool           `json:"needs_credential,omitempty"`
 	CredentialKind  CredentialKind `json:"credential_kind,omitempty"`
-	Error           string         `json:"error,omitempty"`
-	Devices         []DeviceInfo   `json:"devices,omitempty"`
-	Streams         []StreamInfo   `json:"streams,omitempty"`
+	Error           string                `json:"error,omitempty"`
+	Display         string                `json:"display,omitempty"`
+	Displays        []airplay.CaptureDisplay `json:"displays,omitempty"`
+	Devices         []DeviceInfo          `json:"devices,omitempty"`
+	Streams         []StreamInfo          `json:"streams,omitempty"`
 }
 
 // DeviceInfo is a simplified view of a discovered AirPlay device.
@@ -134,6 +138,7 @@ type Config struct {
 	NoVideo      bool
 	AudioSource  airplay.AudioSource
 	ShowCursor   bool
+	Display      string
 	Code         string // default pairing/Digest credential; request Pin overrides it
 }
 
@@ -278,6 +283,7 @@ type activeStream struct {
 	session        *airplay.MirrorSession
 	audioOnly      *airplay.AudioOnlySession
 	mediaSource    string
+	display        string
 	mediaCapture   *airplay.ScreenCapture
 	client         *airplay.AirPlayClient
 	sink           *airplay.BroadcastSink // fan-out video sink (nil when no broadcast)
@@ -294,6 +300,7 @@ type videoCaptureKey struct {
 	maxWidth  int
 	maxHeight int
 	codec     airplay.VideoCodec
+	display   string
 }
 
 // videoCaptureGroup owns one capture/encoder and its byte-stream fan-out. A
@@ -655,6 +662,8 @@ func (d *Daemon) handleRequest(req Request) Response {
 		return d.handleDiscover()
 	case "devices":
 		return d.handleDevices()
+	case "displays":
+		return d.handleDisplays()
 	case "connect", "play":
 		return d.handleConnect(req)
 	case "disconnect":
@@ -757,6 +766,7 @@ func (d *Daemon) statusResponseLocked(ok bool, errMsg string) Response {
 			RateControlReceivers:   format.RateControlReceivers,
 			Source:                 source,
 			MediaSource:            s.mediaSource,
+			Display:                s.display,
 		})
 	}
 	// Sort for deterministic output
@@ -806,6 +816,7 @@ func (d *Daemon) statusResponseLocked(ok bool, errMsg string) Response {
 		NeedsCredential:  credentialKind != "",
 		CredentialKind:   credentialKind,
 		Error:            errMsg,
+		Display:          d.cfg.Display,
 		Streams:          streams,
 	}
 }
@@ -857,8 +868,26 @@ func (d *Daemon) handleDevices() Response {
 	}
 }
 
+func (d *Daemon) handleDisplays() Response {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	displays, err := airplay.ListDisplays(ctx)
+	d.mu.Lock()
+	state := d.overallStateLocked()
+	defaultDisplay := d.cfg.Display
+	d.mu.Unlock()
+	if err != nil {
+		log.Printf("[daemon] list displays failed: %v", err)
+		return Response{OK: false, State: state, Display: defaultDisplay, Error: err.Error()}
+	}
+	return Response{OK: true, State: state, Display: defaultDisplay, Displays: displays}
+}
+
 func (d *Daemon) handleConnect(req Request) Response {
 	if req.Cmd == "play" {
+		if req.Display != "" {
+			return Response{OK: false, Error: "display selection cannot be combined with media playback"}
+		}
 		if d.cfg.NoVideo || d.cfg.TestMode {
 			return Response{OK: false, Error: "play requires a video-enabled daemon outside test mode"}
 		}
@@ -872,6 +901,10 @@ func (d *Daemon) handleConnect(req Request) Response {
 		req.MediaSource = source
 	} else {
 		req.MediaSource = ""
+	}
+	displaySelector := strings.TrimSpace(req.Display)
+	if req.Cmd != "play" && displaySelector == "" {
+		displaySelector = d.cfg.Display
 	}
 	d.mu.Lock()
 	if d.shuttingDown {
@@ -978,6 +1011,7 @@ func (d *Daemon) handleConnect(req Request) Response {
 	entry := &activeStream{
 		deviceIP:     target,
 		mediaSource:  req.MediaSource,
+		display:      displaySelector,
 		state:        StateConnecting,
 		cancelFn:     cancel,
 		credentialCh: make(chan string, 1),
@@ -1431,7 +1465,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 	// fallback used by receivers whose public /info omits displays.
 	var capturePreparation *airplay.CapturePreparation
 	if entry.mediaSource == "" {
-		capturePreparation, err = d.prepareVideoCapture(ctx, screenCastRestoreToken, deviceID)
+		capturePreparation, err = d.prepareVideoCapture(ctx, screenCastRestoreToken, deviceID, entry.display)
 	} else {
 		capturePreparation, err = airplay.PrepareCapture(ctx, airplay.CaptureConfig{
 			FPS: d.cfg.FPS, Bitrate: d.cfg.Bitrate, HWAccel: d.cfg.HWAccel,
@@ -1449,7 +1483,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 	var broadcast *airplay.BroadcastCapture
 	selectedCaptureKey := videoCaptureKey{maxWidth: -1, maxHeight: -1}
 	prepareVideo := func(width, height int, codec airplay.VideoCodec) (airplay.VideoPreparationResult, error) {
-		key := normalizedVideoCaptureKey(width, height, codec)
+		key := normalizedVideoCaptureKeyForDisplay(width, height, entry.display, codec)
 		if entry.mediaSource != "" {
 			selectedCaptureKey = key
 			return airplay.VideoPreparationResult{}, nil
@@ -1479,7 +1513,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 				if saved := d.credStore.Lookup(deviceID); saved != nil && saved.RestoreToken != "" {
 					restoreToken = saved.RestoreToken
 				}
-				replacement, fallbackErr := d.prepareVideoCapture(ctx, restoreToken, deviceID, airplay.VideoCodecH264)
+				replacement, fallbackErr := d.prepareVideoCapture(ctx, restoreToken, deviceID, entry.display, airplay.VideoCodecH264)
 				if fallbackErr != nil {
 					return airplay.VideoPreparationResult{}, fmt.Errorf("%v; prepare H.264 fallback: %w", startErr, fallbackErr)
 				}
@@ -1719,15 +1753,28 @@ func retryMirrorSetupAfterDigestChallenge(
 // normalizedVideoCaptureKey matches the even canvas which the capture pipeline
 // will actually encode. Invalid or incomplete dimensions share the unconstrained
 // group instead of accidentally constraining one axis only.
+func normalizeDisplaySelector(display string) string {
+	sel := strings.TrimSpace(display)
+	if strings.EqualFold(sel, "primary") {
+		return ""
+	}
+	return strings.ToLower(sel)
+}
+
 func normalizedVideoCaptureKey(maxW, maxH int, codecs ...airplay.VideoCodec) videoCaptureKey {
+	return normalizedVideoCaptureKeyForDisplay(maxW, maxH, "", codecs...)
+}
+
+func normalizedVideoCaptureKeyForDisplay(maxW, maxH int, display string, codecs ...airplay.VideoCodec) videoCaptureKey {
 	codec := airplay.VideoCodecH264
 	if len(codecs) > 0 && codecs[0] != "" {
 		codec = codecs[0]
 	}
+	normDisplay := normalizeDisplaySelector(display)
 	if maxW <= 0 || maxH <= 0 {
-		return videoCaptureKey{codec: codec}
+		return videoCaptureKey{codec: codec, display: normDisplay}
 	}
-	return videoCaptureKey{maxWidth: maxW &^ 1, maxHeight: maxH &^ 1, codec: codec}
+	return videoCaptureKey{maxWidth: maxW &^ 1, maxHeight: maxH &^ 1, codec: codec, display: normDisplay}
 }
 
 // prepareVideoCapture completes interactive capture authorization before the
@@ -1735,7 +1782,7 @@ func normalizedVideoCaptureKey(maxW, maxH int, codecs ...airplay.VideoCodec) vid
 // reveals the session-time display canvas. Portal serialization is deliberately
 // separate from captureStartMu: a different user prompt must not block an
 // already-negotiated receiver from starting its encoder before its deadline.
-func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID string, codecs ...airplay.VideoCodec) (*airplay.CapturePreparation, error) {
+func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID, display string, codecs ...airplay.VideoCodec) (*airplay.CapturePreparation, error) {
 	d.capturePortalMu.Lock()
 	defer d.capturePortalMu.Unlock()
 
@@ -1748,6 +1795,7 @@ func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID
 		Bitrate:      d.cfg.Bitrate,
 		HWAccel:      d.cfg.HWAccel,
 		VideoCodec:   codec,
+		Display:      display,
 		ShowCursor:   d.cfg.ShowCursor,
 		RestoreToken: restoreToken,
 	}
@@ -1759,7 +1807,7 @@ func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID
 	d.mu.Lock()
 	source := d.videoSource
 	d.mu.Unlock()
-	if source != nil {
+	if source != nil && normalizeDisplaySelector(source.Display()) == normalizeDisplaySelector(display) {
 		if fork, err := source.Fork(ctx, codec); err == nil {
 			return fork, nil
 		}
@@ -1811,7 +1859,7 @@ func (d *Daemon) getOrStartPreparedCaptureGroup(ctx context.Context, entry *acti
 	d.captureStartMu.Lock()
 	defer d.captureStartMu.Unlock()
 
-	key := normalizedVideoCaptureKey(width, height, codec)
+	key := normalizedVideoCaptureKeyForDisplay(width, height, entry.display, codec)
 	d.mu.Lock()
 	if d.streams[entry.deviceIP] != entry {
 		d.mu.Unlock()
@@ -1922,7 +1970,11 @@ func (d *Daemon) getOrStartCaptureGroup(entry *activeStream, restoreToken, devic
 		// a concrete per-session codec to getOrStartPreparedCaptureGroup instead.
 		codec = airplay.VideoCodecH264
 	}
-	key := normalizedVideoCaptureKey(maxW, maxH, codec)
+	display := entry.display
+	if display == "" {
+		display = d.cfg.Display
+	}
+	key := normalizedVideoCaptureKeyForDisplay(maxW, maxH, display, codec)
 	d.mu.Lock()
 	if d.streams[entry.deviceIP] != entry {
 		d.mu.Unlock()
@@ -1957,6 +2009,7 @@ func (d *Daemon) getOrStartCaptureGroup(entry *activeStream, restoreToken, devic
 		VideoCodec:   codec,
 		MaxWidth:     key.maxWidth,
 		MaxHeight:    key.maxHeight,
+		Display:      display,
 		ShowCursor:   d.cfg.ShowCursor,
 		RestoreToken: restoreToken,
 	}

@@ -1,0 +1,83 @@
+name: Build Windows EXE
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('git-{0}', github.sha) }}
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-fdk-aac
+
+      - name: Set up the Windows C compiler
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $mingwBin = Join-Path $env:MSYS2_LOCATION 'ucrt64\bin'
+          $mingwBin >> $env:GITHUB_PATH
+          "MINGW_BIN=$mingwBin" >> $env:GITHUB_ENV
+          "CC=gcc" >> $env:GITHUB_ENV
+
+      - name: Enable Media Foundation on Windows Server
+        shell: powershell
+        run: |
+          if (-not (Test-Path "$env:WINDIR\System32\mfh264enc.dll")) {
+            $feature = Install-WindowsFeature Server-Media-Foundation
+            if (-not $feature.Success) { throw 'Could not install Media Foundation' }
+          }
+
+      - name: Vet and test Windows native build
+        shell: bash
+        run: |
+          go vet -tags no_gstreamer ./...
+          go test -tags no_gstreamer ./internal/airplay -run '^(TestResolveDisplay|TestParseXrandrOutputs|TestNativeDesktopPattern)$' -count=1 -v
+          go test -tags no_gstreamer ./internal/daemon/... ./cmd/doubletake -count=1
+
+      - name: Build doubletake.exe
+        shell: bash
+        run: |
+          mkdir -p dist
+          version_flags="-s -w -X doubletake/internal/version.Version=$VERSION -X doubletake/internal/version.Commit=$GITHUB_SHA"
+          go build -trimpath -tags no_gstreamer -ldflags "$version_flags" -o dist/doubletake.exe ./cmd/doubletake
+          cp "$(cygpath -u "$MINGW_BIN")/libfdk-aac-2.dll" dist/
+          cp LICENSE COPYING.GPL dist/
+
+      - name: Smoke-test doubletake.exe
+        shell: bash
+        run: |
+          runtime_path="$(cygpath -u "$WINDIR")/System32"
+          PATH="$runtime_path" dist/doubletake.exe -version
+          PATH="$runtime_path" dist/doubletake.exe ctl -help >/dev/null
+          PATH="$runtime_path" dist/doubletake.exe -list-displays -json || echo "no active display session on headless runner"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: doubletake-windows-x86_64
+          path: dist/*
+          if-no-files-found: error

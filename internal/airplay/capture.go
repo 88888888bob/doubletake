@@ -39,6 +39,7 @@ type CaptureConfig struct {
 
 	X11WindowID   uint64
 	X11WindowName string
+	Display       string // target display selector: empty/"primary", "secondary", 1-based index, ID, or name
 
 	ShowCursor bool // show the mouse cursor in the captured video (Wayland and X11)
 
@@ -265,7 +266,7 @@ func PrepareCapture(ctx context.Context, cfg CaptureConfig) (*CapturePreparation
 	kind := capturePreparationX11
 	if cfg.MediaSource != "" {
 		kind = capturePreparationMedia
-	} else if nativeDesktopSource(runtime.GOOS, cfg.ShowCursor) != nil {
+	} else if nativeDesktopSource(runtime.GOOS, cfg.ShowCursor, 0) != nil {
 		kind = capturePreparationNativeDesktop
 	} else if (cfg.X11WindowID != 0 || cfg.X11WindowName != "") && os.Getenv("DISPLAY") != "" {
 		kind = capturePreparationX11
@@ -318,9 +319,18 @@ func PrepareCapture(ctx context.Context, cfg CaptureConfig) (*CapturePreparation
 		if cfg.X11WindowID != 0 || cfg.X11WindowName != "" {
 			return nil, fmt.Errorf("X11 window options require the X11 capture backend")
 		}
-		source := nativeDesktopSource(runtime.GOOS, cfg.ShowCursor)
+		source := nativeDesktopSource(runtime.GOOS, cfg.ShowCursor, 0)
 		if !hasGstElement(source[0]) {
 			return nil, fmt.Errorf("desktop capture on %s requires GStreamer %s", runtime.GOOS, source[0])
+		}
+		if cfg.Display != "" {
+			displays, err := ListDisplays(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("enumerate displays: %w", err)
+			}
+			if _, err := ResolveDisplay(displays, cfg.Display); err != nil {
+				return nil, err
+			}
 		}
 		return preparation, nil
 	}
@@ -342,6 +352,9 @@ func PrepareCapture(ctx context.Context, cfg CaptureConfig) (*CapturePreparation
 	}
 	if err := probeWaylandDisplay(ctx, os.Getenv("WAYLAND_DISPLAY")); err != nil {
 		return nil, err
+	}
+	if cfg.Display != "" {
+		log.Printf("[CAPTURE] note: Wayland screencast portal selects the display interactively; -display %q is ignored", cfg.Display)
 	}
 	nodeID, pwFd, portal, restoreToken, err := requestScreencast(ctx, cfg.RestoreToken, cfg.ShowCursor, &preparation.streamSize, func(source SourceInfo) {
 		preparation.source = source
@@ -1810,11 +1823,14 @@ func startPreparedX11Capture(startupCtx, lifetimeCtx context.Context, cfg Captur
 		ximageSrcArgs = append(ximageSrcArgs, fmt.Sprintf("xname=%s", cfg.X11WindowName))
 		dbg("[CAPTURE] capturing X11 window name=%q", cfg.X11WindowName)
 	} else {
-		// Detect primary monitor geometry — ximagesrc captures the full X screen
+		// Detect target monitor geometry — ximagesrc captures the full X screen
 		// (all monitors combined). On multi-monitor setups this wastes CPU on pixels
-		// we don't need, so crop to the primary monitor. The encoded resolution is
-		// then the primary monitor's native resolution (no rescaling).
-		startX, startY, endX, endY := detectPrimaryMonitor(startupCtx, display)
+		// we don't need, so crop to the selected (or primary) monitor.
+		startX, startY, endX, endY, err := detectMonitor(startupCtx, display, cfg.Display)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
 		if endX > startX && endY > startY {
 			ximageSrcArgs = append(ximageSrcArgs,
 				fmt.Sprintf("startx=%d", startX),
@@ -2047,57 +2063,37 @@ func (sc *ScreenCapture) Stop() {
 	})
 }
 
-// detectPrimaryMonitor queries xrandr to find the primary monitor's geometry.
-// Returns (startX, startY, endX, endY) bounding the primary monitor, where
-// endX = startX + monitor_width and endY = startY + monitor_height. If
-// detection fails it returns all zeros, meaning no cropping should be applied.
-func detectPrimaryMonitor(ctx context.Context, display string) (startX, startY, endX, endY int) {
-	// Run xrandr to get connected outputs with geometry
+// detectMonitor queries xrandr to find the selected (or primary) monitor's
+// geometry. Returns (startX, startY, endX, endY) bounding the monitor. When
+// selector is empty and xrandr fails, it returns all zeros so capture falls
+// back to uncropped; when selector is explicit, errors are returned.
+func detectMonitor(ctx context.Context, display, selector string) (startX, startY, endX, endY int, err error) {
 	out, err := exec.CommandContext(normalizeContext(ctx), "xrandr", "--display", display, "--query").Output()
 	if err != nil {
+		if selector != "" {
+			return 0, 0, 0, 0, fmt.Errorf("xrandr failed while resolving display %q: %w", selector, err)
+		}
 		dbg("[CAPTURE] xrandr failed: %v, skipping monitor crop", err)
-		return 0, 0, 0, 0
+		return 0, 0, 0, 0, nil
 	}
 
-	// Parse lines like: "DP-3 connected primary 1920x1080+0+0"
-	// or "DP-1 connected 1920x1080+1920+0"
-	// Format: <name> connected [primary] <W>x<H>+<X>+<Y>
-	var px, py, pw, ph int
-	var found bool
-	for _, line := range strings.Split(string(out), "\n") {
-		if !strings.Contains(line, " connected") {
-			continue
+	displays := parseXrandrOutputs(string(out))
+	if len(displays) == 0 {
+		if selector != "" {
+			return 0, 0, 0, 0, fmt.Errorf("xrandr reported no active outputs for display %q", selector)
 		}
-		// Try primary first
-		if strings.Contains(line, " primary ") {
-			if x, y, w, h, ok := parseXrandrGeometry(line); ok {
-				px, py, pw, ph = x, y, w, h
-				found = true
-				break
-			}
-		}
-	}
-	// If no primary found, use the first connected output
-	if !found {
-		for _, line := range strings.Split(string(out), "\n") {
-			if !strings.Contains(line, " connected") {
-				continue
-			}
-			if x, y, w, h, ok := parseXrandrGeometry(line); ok {
-				px, py, pw, ph = x, y, w, h
-				found = true
-				break
-			}
-		}
-	}
-
-	if !found || pw <= 0 || ph <= 0 {
 		dbg("[CAPTURE] couldn't parse xrandr output, skipping monitor crop")
-		return 0, 0, 0, 0
+		return 0, 0, 0, 0, nil
 	}
-
-	dbg("[CAPTURE] primary monitor: %dx%d at +%d+%d", pw, ph, px, py)
-	return px, py, px + pw, py + ph
+	for i := range displays {
+		displays[i].Index = i + 1
+	}
+	selected, err := ResolveDisplay(displays, selector)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	log.Printf("[CAPTURE] selected X11 display #%d %q at +%d+%d (%dx%d)", selected.Index, selected.ID, selected.X, selected.Y, selected.Width, selected.Height)
+	return selected.X, selected.Y, selected.X + selected.Width, selected.Y + selected.Height, nil
 }
 
 // parseXrandrGeometry extracts the X/Y offset and width/height from an xrandr

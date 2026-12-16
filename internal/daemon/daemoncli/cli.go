@@ -52,16 +52,34 @@ func Run(name string, argv []string) int {
 		resp, err = client.Discover()
 	case "devices":
 		resp, err = client.Devices()
+	case "displays":
+		resp, err = client.Displays()
 	case "connect":
+		cfs := flag.NewFlagSet(name+" connect", flag.ContinueOnError)
+		cfs.SetOutput(os.Stderr)
+		display := cfs.String("display", "", "target display selector")
+		deviceID := cfs.String("device-id", "", "expected receiver device ID")
+		if parseErr := cfs.Parse(args[1:]); parseErr != nil {
+			if errors.Is(parseErr, flag.ErrHelp) {
+				return 0
+			}
+			return 2
+		}
+		cArgs := cfs.Args()
 		target := ""
 		pin := ""
-		if len(args) >= 2 {
-			target = args[1]
+		if len(cArgs) >= 1 {
+			target = cArgs[0]
 		}
-		if len(args) >= 3 {
-			pin = args[2]
+		if len(cArgs) >= 2 {
+			pin = cArgs[1]
 		}
-		resp, err = client.Connect(target, 0, pin)
+		resp, err = client.ConnectWithOptions(daemon.Request{
+			Target:   target,
+			Pin:      pin,
+			Display:  *display,
+			DeviceID: *deviceID,
+		})
 	case "play":
 		if len(args) < 2 || len(args) > 3 {
 			fmt.Fprintf(os.Stderr, "Usage: %s play SOURCE [target]\n", name)
@@ -138,5 +156,5 @@ func Run(name string, argv []string) int {
 }
 
 func usage(name string) {
-	fmt.Fprintf(os.Stderr, "Usage: %s [-socket path] <command> [args]\n\nCommands:\n  status                              Show daemon state and all active streams\n  discover                            Discover AirPlay devices on the network\n  devices                             List cached discovered devices\n  connect [target] [PIN-or-password]   Start streaming (to target IP, or first free device)\n  play SOURCE [target]                 Play media from a file or HTTP(S) URL\n  pin <PIN-or-password>                Submit pairing credentials for a waiting device\n  disconnect [target]                  Stop streaming (all streams, or only the given IP)\n  mute [target]                        Mute receiver audio (all streams, or only the given IP)\n  unmute [target]                      Unmute receiver audio (all streams, or only the given IP)\n  volume TARGET [DB]                   Get or set the receiver playback level in dB\n\nFlags:\n  -socket path                        Override daemon socket path (default: %s)\n  -version                            Show version and exit\n  -help, -h                           Show command-line help\n", name, daemon.DefaultSocketPath())
+	fmt.Fprintf(os.Stderr, "Usage: %s [-socket path] <command> [args]\n\nCommands:\n  status                              Show daemon state and all active streams\n  discover                            Discover AirPlay devices on the network\n  devices                             List cached discovered devices\n  displays                            List active local displays\n  connect [flags] [target] [PIN]       Start streaming (flags: -display, -device-id)\n  play SOURCE [target]                 Play media from a file or HTTP(S) URL\n  pin <PIN-or-password>                Submit pairing credentials for a waiting device\n  disconnect [target]                  Stop streaming (all streams, or only the given IP)\n  mute [target]                        Mute receiver audio (all streams, or only the given IP)\n  unmute [target]                      Unmute receiver audio (all streams, or only the given IP)\n  volume TARGET [DB]                   Get or set the receiver playback level in dB\n\nFlags:\n  -socket path                        Override daemon socket path (default: %s)\n  -version                            Show version and exit\n  -help, -h                           Show command-line help\n", name, daemon.DefaultSocketPath())
 }
