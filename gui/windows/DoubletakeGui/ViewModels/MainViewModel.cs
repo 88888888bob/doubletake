@@ -1,7 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
-using System.Windows;
 using System.Windows.Threading;
 using DoubletakeGui.Models;
 using DoubletakeGui.Services;
@@ -17,12 +16,18 @@ public sealed class CredentialPromptRequest
 
 public sealed class MainViewModel : ViewModelBase
 {
+    private const double MinVolumeDb = -30.0;
+    private const double MaxVolumeDb = 0.0;
+
     private readonly AppLogger _logger;
     private readonly SettingsStore _settingsStore;
     private readonly DoubletakeCliService _cli;
     private readonly DispatcherTimer _pollTimer;
     private readonly SemaphoreSlim _pollSemaphore = new(1, 1);
     private readonly HashSet<string> _promptedPinTargets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<DeviceInfo> _allDevices = [];
+    private readonly HashSet<string> _favoriteNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _deviceAliases = new(StringComparer.OrdinalIgnoreCase);
 
     private string _doubletakePath = string.Empty;
     private bool _isDaemonRunning;
@@ -33,7 +38,9 @@ public sealed class MainViewModel : ViewModelBase
     private DeviceInfo? _selectedDevice;
     private StreamInfo? _selectedStream;
     private string _manualTargetIp = string.Empty;
-    private double _volumeDb = -6.0;
+    private string _connectCredential = string.Empty;
+    private string _deviceSearchText = string.Empty;
+    private int _volumePercent = 80;
     private string _resolution = "max";
     private int _fps = 30;
     private bool _noAudio;
@@ -45,6 +52,7 @@ public sealed class MainViewModel : ViewModelBase
     public ObservableCollection<string> LogEntries => _logger.Entries;
 
     public event Func<CredentialPromptRequest, Task<string?>>? CredentialRequested;
+    public event Func<DeviceInfo, string?>? RenameDeviceRequested;
     public event Func<string?>? BrowseExeRequested;
 
     public string DoubletakePath
@@ -149,19 +157,42 @@ public sealed class MainViewModel : ViewModelBase
         }
     }
 
-    public double VolumeDb
+    /// <summary>
+    /// 可选：连接需要密码/PIN 设备时预先提供的凭据（仅内存持有，不落盘、不输出日志）。
+    /// </summary>
+    public string ConnectCredential
     {
-        get => _volumeDb;
+        get => _connectCredential;
+        set => SetProperty(ref _connectCredential, value);
+    }
+
+    public string DeviceSearchText
+    {
+        get => _deviceSearchText;
         set
         {
-            if (SetProperty(ref _volumeDb, Math.Round(value, 1)))
+            if (SetProperty(ref _deviceSearchText, value))
             {
-                OnPropertyChanged(nameof(VolumeDbLabel));
+                ApplyDeviceFilterAndSort();
+                ClearSearchCommand?.RaiseCanExecuteChanged();
             }
         }
     }
 
-    public string VolumeDbLabel => $"{VolumeDb:0.0} dB";
+    public int VolumePercent
+    {
+        get => _volumePercent;
+        set
+        {
+            var clamped = Math.Clamp(value, 0, 100);
+            if (SetProperty(ref _volumePercent, clamped))
+            {
+                OnPropertyChanged(nameof(VolumeLabel));
+            }
+        }
+    }
+
+    public string VolumeLabel => $"{VolumePercent}% ({PercentToDb(VolumePercent):0.0} dB)";
 
     public string Resolution
     {
@@ -215,11 +246,15 @@ public sealed class MainViewModel : ViewModelBase
     public AsyncRelayCommand RefreshDisplaysCommand { get; }
     public AsyncRelayCommand DiscoverDevicesCommand { get; }
     public AsyncRelayCommand ConnectCommand { get; }
+    public AsyncRelayCommand SubmitCredentialManualCommand { get; }
     public AsyncRelayCommand DisconnectSelectedCommand { get; }
     public AsyncRelayCommand DisconnectAllCommand { get; }
     public AsyncRelayCommand MuteCommand { get; }
     public AsyncRelayCommand UnmuteCommand { get; }
     public AsyncRelayCommand ApplyVolumeCommand { get; }
+    public RelayCommand<DeviceInfo> ToggleFavoriteCommand { get; }
+    public RelayCommand<DeviceInfo> RenameDeviceCommand { get; }
+    public RelayCommand ClearSearchCommand { get; }
     public RelayCommand BrowseExeCommand { get; }
     public RelayCommand ClearLogsCommand { get; }
     public RelayCommand OpenLogFolderCommand { get; }
@@ -237,18 +272,37 @@ public sealed class MainViewModel : ViewModelBase
         _noAudio = saved.NoAudio;
         _debugLogging = saved.DebugLogging;
 
+        foreach (var fav in saved.FavoriteDeviceNames)
+        {
+            if (!string.IsNullOrWhiteSpace(fav))
+            {
+                _favoriteNames.Add(fav.Trim());
+            }
+        }
+        foreach (var kv in saved.DeviceAliases)
+        {
+            if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+            {
+                _deviceAliases[kv.Key.Trim()] = kv.Value.Trim();
+            }
+        }
+
         SeedDefaultDisplays(saved.DisplaySelector);
 
         ToggleDaemonCommand = new AsyncRelayCommand(ToggleDaemonAsync, _logger, () => !IsBusy && (!IsDaemonRunning || _cli.OwnsDaemonProcess));
         RefreshDisplaysCommand = new AsyncRelayCommand(RefreshDisplaysAsync, _logger, () => !IsBusy && IsFileValid);
         DiscoverDevicesCommand = new AsyncRelayCommand(DiscoverDevicesAsync, _logger, () => !IsBusy && IsFileValid);
         ConnectCommand = new AsyncRelayCommand(ConnectAsync, _logger, CanConnect);
+        SubmitCredentialManualCommand = new AsyncRelayCommand(SubmitCredentialManualAsync, _logger, () => !IsBusy && IsDaemonRunning && HasPendingCredential());
         DisconnectSelectedCommand = new AsyncRelayCommand(DisconnectSelectedAsync, _logger, () => !IsBusy && IsDaemonRunning && SelectedStream is not null);
         DisconnectAllCommand = new AsyncRelayCommand(DisconnectAllAsync, _logger, () => !IsBusy && IsDaemonRunning && Streams.Count > 0);
         MuteCommand = new AsyncRelayCommand(() => SetMuteAsync(true), _logger, () => !IsBusy && IsDaemonRunning && Streams.Count > 0);
         UnmuteCommand = new AsyncRelayCommand(() => SetMuteAsync(false), _logger, () => !IsBusy && IsDaemonRunning && Streams.Count > 0);
         ApplyVolumeCommand = new AsyncRelayCommand(ApplyVolumeAsync, _logger, () => !IsBusy && IsDaemonRunning && !string.IsNullOrWhiteSpace(ResolveVolumeTarget()));
 
+        ToggleFavoriteCommand = new RelayCommand<DeviceInfo>(ToggleFavorite);
+        RenameDeviceCommand = new RelayCommand<DeviceInfo>(RenameDevice);
+        ClearSearchCommand = new RelayCommand(() => DeviceSearchText = string.Empty, () => !string.IsNullOrWhiteSpace(DeviceSearchText));
         BrowseExeCommand = new RelayCommand(BrowseExe);
         ClearLogsCommand = new RelayCommand(() => _logger.ClearUiEntries());
         OpenLogFolderCommand = new RelayCommand(OpenLogFolder);
@@ -264,7 +318,7 @@ public sealed class MainViewModel : ViewModelBase
 
     public async Task InitializeAsync()
     {
-        _logger.Info($"GUI 初始化开始: exe={DoubletakePath}");
+        _logger.Info($"GUI 初始化开始: exe={DoubletakePath}, favorites={_favoriteNames.Count}, aliases={_deviceAliases.Count}");
         _pollTimer.Start();
 
         if (!IsFileValid)
@@ -418,9 +472,38 @@ public sealed class MainViewModel : ViewModelBase
             return;
         }
 
+        _allDevices.Clear();
+        _allDevices.AddRange(result.Data.Devices);
+        ApplyDeviceFilterAndSort();
+
+        StatusBanner = $"扫描完成，共发现 {_allDevices.Count} 台 AirPlay 设备。";
+    }
+
+    private void ApplyDeviceFilterAndSort()
+    {
         var prevIp = SelectedDevice?.Ip;
+        var keyword = DeviceSearchText.Trim();
+
+        foreach (var device in _allDevices)
+        {
+            device.IsFavorite = !string.IsNullOrWhiteSpace(device.Name) && _favoriteNames.Contains(device.Name);
+            device.CustomAlias = !string.IsNullOrWhiteSpace(device.Name) && _deviceAliases.TryGetValue(device.Name, out var alias)
+                ? alias
+                : null;
+        }
+
+        var filtered = _allDevices
+            .Where(d => string.IsNullOrEmpty(keyword)
+                || d.DisplayName.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+                || d.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+                || d.Model.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+                || d.Ip.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(d => d.IsFavorite)
+            .ThenBy(d => d.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         Devices.Clear();
-        foreach (var dev in result.Data.Devices)
+        foreach (var dev in filtered)
         {
             Devices.Add(dev);
         }
@@ -433,8 +516,62 @@ public sealed class MainViewModel : ViewModelBase
         {
             SelectedDevice = Devices[0];
         }
+    }
 
-        StatusBanner = $"扫描完成，共发现 {Devices.Count} 台 AirPlay 设备。";
+    private void ToggleFavorite(DeviceInfo? device)
+    {
+        if (device is null || string.IsNullOrWhiteSpace(device.Name))
+        {
+            return;
+        }
+
+        if (_favoriteNames.Contains(device.Name))
+        {
+            _favoriteNames.Remove(device.Name);
+            _logger.Info($"取消收藏设备: name={device.Name}");
+            StatusBanner = $"已取消收藏“{device.DisplayName}”。";
+        }
+        else
+        {
+            _favoriteNames.Add(device.Name);
+            _logger.Info($"收藏设备: name={device.Name}");
+            StatusBanner = $"已收藏“{device.DisplayName}”，将在列表顶部优先显示。";
+        }
+
+        SaveSettings();
+        ApplyDeviceFilterAndSort();
+    }
+
+    private void RenameDevice(DeviceInfo? device)
+    {
+        if (device is null || string.IsNullOrWhiteSpace(device.Name) || RenameDeviceRequested is null)
+        {
+            return;
+        }
+
+        var result = RenameDeviceRequested.Invoke(device);
+        if (result is null)
+        {
+            return;
+        }
+
+        var trimmed = result.Trim();
+        if (string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, device.Name, StringComparison.Ordinal))
+        {
+            _deviceAliases.Remove(device.Name);
+            _logger.Info($"清除设备别名: name={device.Name}");
+            StatusBanner = $"已恢复设备原名“{device.Name}”。";
+        }
+        else
+        {
+            _deviceAliases[device.Name] = trimmed;
+            _logger.Info($"重命名设备: name={device.Name}, alias={trimmed}");
+            StatusBanner = $"已将“{device.Name}”重命名为“{trimmed}”。";
+        }
+
+        SaveSettings();
+        ApplyDeviceFilterAndSort();
+        SyncStreamAliases();
     }
 
     private bool CanConnect(object? _)
@@ -452,6 +589,7 @@ public sealed class MainViewModel : ViewModelBase
         var target = !string.IsNullOrWhiteSpace(manual) ? manual : SelectedDevice?.Ip ?? string.Empty;
         var deviceId = string.IsNullOrWhiteSpace(manual) ? SelectedDevice?.DeviceId : null;
         var displaySelector = SelectedDisplay?.EffectiveSelector;
+        var credential = string.IsNullOrWhiteSpace(ConnectCredential) ? null : ConnectCredential;
 
         if (string.IsNullOrWhiteSpace(target))
         {
@@ -469,21 +607,42 @@ public sealed class MainViewModel : ViewModelBase
 
             _promptedPinTargets.Remove(target);
             StatusBanner = $"正在连接 {target}（屏幕：{(string.IsNullOrWhiteSpace(displaySelector) ? "默认" : displaySelector)}）...";
-            var result = await _cli.ConnectAsync(DoubletakePath, target, displaySelector, deviceId, null);
+            var result = await _cli.ConnectAsync(DoubletakePath, target, displaySelector, deviceId, credential);
             if (!result.Success)
             {
                 StatusBanner = $"连接失败：{result.ErrorMessage}";
                 return;
             }
 
-            ApplyStatusResponse(result.Data);
-            StatusBanner = $"已向 {target} 发起投屏连接。";
+            if (result.Data is not null)
+            {
+                ApplyStatusResponse(result.Data);
+                StatusBanner = $"已向 {target} 发起投屏连接。";
+                await CheckAndPromptCredentialAsync(result.Data);
+            }
         }
         finally
         {
             IsBusy = false;
         }
     }
+
+    private async Task SubmitCredentialManualAsync()
+    {
+        var statusResult = await _cli.GetStatusAsync(DoubletakePath);
+        if (!statusResult.Success || statusResult.Data is null)
+        {
+            StatusBanner = $"查询认证状态失败：{statusResult.ErrorMessage}";
+            return;
+        }
+
+        _promptedPinTargets.Clear();
+        await CheckAndPromptCredentialAsync(statusResult.Data);
+    }
+
+    private bool HasPendingCredential()
+        => string.Equals(DaemonStateText, "等待认证", StringComparison.Ordinal)
+           || Streams.Any(s => string.Equals(s.State, "pin_required", StringComparison.OrdinalIgnoreCase));
 
     private async Task DisconnectSelectedAsync()
     {
@@ -496,7 +655,7 @@ public sealed class MainViewModel : ViewModelBase
         try
         {
             var target = SelectedStream.DeviceIp;
-            StatusBanner = $"正在断开 {SelectedStream.Device} ({target})...";
+            StatusBanner = $"正在断开 {SelectedStream.DisplayDeviceName} ({target})...";
             var result = await _cli.DisconnectAsync(DoubletakePath, target);
             StatusBanner = result.Success ? $"已断开 {target}。" : $"断开失败：{result.ErrorMessage}";
             if (result.Data is not null)
@@ -563,12 +722,14 @@ public sealed class MainViewModel : ViewModelBase
             return;
         }
 
+        var db = PercentToDb(VolumePercent);
         IsBusy = true;
         try
         {
-            var result = await _cli.SetVolumeAsync(DoubletakePath, target, VolumeDb);
+            _logger.Info($"设置设备音量: target={target}, percent={VolumePercent}%, db={db:0.0}");
+            var result = await _cli.SetVolumeAsync(DoubletakePath, target, db);
             StatusBanner = result.Success
-                ? $"已设置 {target} 音量为 {VolumeDb:0.0} dB。"
+                ? $"已设置 {target} 音量为 {VolumePercent}% ({db:0.0} dB)。"
                 : $"音量调节失败：{result.ErrorMessage}";
         }
         finally
@@ -576,6 +737,12 @@ public sealed class MainViewModel : ViewModelBase
             IsBusy = false;
         }
     }
+
+    private static double PercentToDb(int percent)
+        => Math.Round(MinVolumeDb + (Math.Clamp(percent, 0, 100) / 100.0) * (MaxVolumeDb - MinVolumeDb), 1);
+
+    private static int DbToPercent(double db)
+        => (int)Math.Round(Math.Clamp((db - MinVolumeDb) / (MaxVolumeDb - MinVolumeDb), 0.0, 1.0) * 100.0);
 
     private string? ResolveVolumeTarget()
         => SelectedStream?.DeviceIp ?? Streams.FirstOrDefault()?.DeviceIp;
@@ -666,6 +833,10 @@ public sealed class MainViewModel : ViewModelBase
         Streams.Clear();
         foreach (var stream in resp.Streams)
         {
+            if (!string.IsNullOrWhiteSpace(stream.Device) && _deviceAliases.TryGetValue(stream.Device, out var alias))
+            {
+                stream.CustomAlias = alias;
+            }
             Streams.Add(stream);
         }
 
@@ -681,10 +852,34 @@ public sealed class MainViewModel : ViewModelBase
 
         if (resp.VolumeDb.HasValue)
         {
-            VolumeDb = resp.VolumeDb.Value;
+            VolumePercent = DbToPercent(resp.VolumeDb.Value);
         }
 
         RefreshCommandStates();
+    }
+
+    private void SyncStreamAliases()
+    {
+        if (Streams.Count == 0)
+        {
+            return;
+        }
+
+        var snapshot = Streams.ToList();
+        var selectedIp = SelectedStream?.DeviceIp;
+        Streams.Clear();
+        foreach (var stream in snapshot)
+        {
+            stream.CustomAlias = !string.IsNullOrWhiteSpace(stream.Device) && _deviceAliases.TryGetValue(stream.Device, out var alias)
+                ? alias
+                : null;
+            Streams.Add(stream);
+        }
+        if (!string.IsNullOrWhiteSpace(selectedIp))
+        {
+            SelectedStream = Streams.FirstOrDefault(s =>
+                string.Equals(s.DeviceIp, selectedIp, StringComparison.OrdinalIgnoreCase));
+        }
     }
 
     private async Task CheckAndPromptCredentialAsync(DaemonResponse resp)
@@ -715,9 +910,11 @@ public sealed class MainViewModel : ViewModelBase
         }
 
         _promptedPinTargets.Add(targetIp);
+        var rawName = waitingStream?.Device ?? resp.Device ?? targetIp;
+        var displayName = _deviceAliases.TryGetValue(rawName, out var alias) ? alias : rawName;
         var request = new CredentialPromptRequest
         {
-            TargetLabel = waitingStream?.Device ?? resp.Device ?? targetIp,
+            TargetLabel = displayName,
             TargetIp = targetIp,
             CredentialKind = waitingStream?.CredentialKind ?? resp.CredentialKind ?? "pin"
         };
@@ -730,13 +927,12 @@ public sealed class MainViewModel : ViewModelBase
             return;
         }
 
-        var pinResult = resp.Streams.Count(s => string.Equals(s.State, "pin_required", StringComparison.OrdinalIgnoreCase)) > 1
-            && !string.IsNullOrWhiteSpace(waitingStream?.DeviceIp)
+        var pinResult = !string.IsNullOrWhiteSpace(waitingStream?.DeviceIp)
             ? await _cli.ConnectAsync(DoubletakePath, waitingStream!.DeviceIp, null, null, secret)
             : await _cli.SubmitPinAsync(DoubletakePath, secret);
 
         StatusBanner = pinResult.Success
-            ? "已提交配对凭据，正在继续连接..."
+            ? "已提交认证凭据，正在继续连接..."
             : $"认证提交失败：{pinResult.ErrorMessage}";
     }
 
@@ -787,7 +983,9 @@ public sealed class MainViewModel : ViewModelBase
             Resolution = Resolution,
             Fps = Fps,
             NoAudio = NoAudio,
-            DebugLogging = DebugLogging
+            DebugLogging = DebugLogging,
+            FavoriteDeviceNames = _favoriteNames.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList(),
+            DeviceAliases = new Dictionary<string, string>(_deviceAliases, StringComparer.OrdinalIgnoreCase)
         });
     }
 
@@ -797,6 +995,7 @@ public sealed class MainViewModel : ViewModelBase
         RefreshDisplaysCommand?.RaiseCanExecuteChanged();
         DiscoverDevicesCommand?.RaiseCanExecuteChanged();
         ConnectCommand?.RaiseCanExecuteChanged();
+        SubmitCredentialManualCommand?.RaiseCanExecuteChanged();
         DisconnectSelectedCommand?.RaiseCanExecuteChanged();
         DisconnectAllCommand?.RaiseCanExecuteChanged();
         MuteCommand?.RaiseCanExecuteChanged();

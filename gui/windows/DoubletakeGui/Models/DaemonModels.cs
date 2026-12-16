@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 
 namespace DoubletakeGui.Models;
@@ -134,8 +136,13 @@ public sealed class CaptureDisplay
 /// <summary>
 /// 对应 internal/daemon/daemon.go 中的 DeviceInfo。
 /// </summary>
-public sealed class DeviceInfo
+public sealed class DeviceInfo : INotifyPropertyChanged
 {
+    private bool _isFavorite;
+    private string? _customAlias;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     [JsonPropertyName("name")]
     public string Name { get; set; } = string.Empty;
 
@@ -155,9 +162,61 @@ public sealed class DeviceInfo
     public bool AudioOnly { get; set; }
 
     [JsonIgnore]
-    public string Subtitle => AudioOnly
-        ? $"{Ip}:{Port}  •  纯音频  •  {Model}"
-        : $"{Ip}:{Port}  •  {Model}";
+    public bool IsFavorite
+    {
+        get => _isFavorite;
+        set
+        {
+            if (_isFavorite == value)
+            {
+                return;
+            }
+            _isFavorite = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(FavoriteGlyph));
+        }
+    }
+
+    [JsonIgnore]
+    public string FavoriteGlyph => IsFavorite ? "★" : "☆";
+
+    [JsonIgnore]
+    public string? CustomAlias
+    {
+        get => _customAlias;
+        set
+        {
+            var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            if (string.Equals(_customAlias, normalized, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _customAlias = normalized;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(DisplayName));
+            OnPropertyChanged(nameof(Subtitle));
+        }
+    }
+
+    [JsonIgnore]
+    public string DisplayName => string.IsNullOrWhiteSpace(CustomAlias) ? Name : CustomAlias;
+
+    [JsonIgnore]
+    public string Subtitle
+    {
+        get
+        {
+            var baseInfo = AudioOnly
+                ? $"{Ip}:{Port}  •  纯音频  •  {Model}"
+                : $"{Ip}:{Port}  •  {Model}";
+            return string.IsNullOrWhiteSpace(CustomAlias)
+                ? baseInfo
+                : $"原名: {Name}  •  {baseInfo}";
+        }
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
+        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
 
 /// <summary>
@@ -227,6 +286,12 @@ public sealed class StreamInfo
 
     [JsonPropertyName("media_source")]
     public string? MediaSource { get; set; }
+
+    [JsonIgnore]
+    public string? CustomAlias { get; set; }
+
+    [JsonIgnore]
+    public string DisplayDeviceName => string.IsNullOrWhiteSpace(CustomAlias) ? Device : $"{CustomAlias} ({Device})";
 
     [JsonIgnore]
     public string StateLabel => State switch

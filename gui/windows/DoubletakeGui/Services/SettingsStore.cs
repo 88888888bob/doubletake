@@ -11,6 +11,8 @@ public sealed class GuiSettings
     public int Fps { get; set; } = 30;
     public bool NoAudio { get; set; }
     public bool DebugLogging { get; set; }
+    public List<string> FavoriteDeviceNames { get; set; } = [];
+    public Dictionary<string, string> DeviceAliases { get; set; } = [];
 }
 
 /// <summary>

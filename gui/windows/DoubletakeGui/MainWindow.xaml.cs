@@ -1,5 +1,7 @@
 using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Windows;
+using DoubletakeGui.Models;
 using DoubletakeGui.ViewModels;
 using DoubletakeGui.Views;
 using Microsoft.Win32;
@@ -18,9 +20,33 @@ public partial class MainWindow : Window
 
         _viewModel.BrowseExeRequested += OnBrowseExeRequested;
         _viewModel.CredentialRequested += OnCredentialRequested;
+        _viewModel.RenameDeviceRequested += OnRenameDeviceRequested;
         _viewModel.LogEntries.CollectionChanged += OnLogEntriesChanged;
 
         Loaded += async (_, _) => await _viewModel.InitializeAsync();
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        var prompt = _viewModel.Streams.Count > 0
+            ? $"当前有 {_viewModel.Streams.Count} 路投屏会话正在运行，退出将断开所有连接。\n\n确定要退出 Doubletake 吗？"
+            : "确定要退出 Doubletake 投屏控制台吗？";
+
+        var result = MessageBox.Show(
+            this,
+            prompt,
+            "确认退出",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question,
+            MessageBoxResult.No);
+
+        if (result != MessageBoxResult.Yes)
+        {
+            e.Cancel = true;
+            return;
+        }
+
+        base.OnClosing(e);
     }
 
     private string? OnBrowseExeRequested()
@@ -42,6 +68,23 @@ public partial class MainWindow : Window
         };
         var confirmed = dialog.ShowDialog() == true;
         return Task.FromResult(confirmed ? dialog.SecretValue : null);
+    }
+
+    private string? OnRenameDeviceRequested(DeviceInfo device)
+    {
+        var dialog = new RenameDeviceDialog(device)
+        {
+            Owner = this
+        };
+        return dialog.ShowDialog() == true ? dialog.AliasResult : null;
+    }
+
+    private void OnConnectPasswordChanged(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.PasswordBox box)
+        {
+            _viewModel.ConnectCredential = box.Password;
+        }
     }
 
     private void OnLogEntriesChanged(object? sender, NotifyCollectionChangedEventArgs e)
