@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: Build Windows (EXE + GUI)
 
 on:
   push:
@@ -76,8 +76,40 @@ jobs:
           PATH="$runtime_path" dist/doubletake.exe ctl -help >/dev/null
           PATH="$runtime_path" dist/doubletake.exe -list-displays -json || echo "no active display session on headless runner"
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build DoubletakeGui.exe
+        shell: pwsh
+        run: |
+          dotnet publish gui/windows/DoubletakeGui/DoubletakeGui.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -p:PublishSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o dist-gui
+          Copy-Item dist-gui/DoubletakeGui.exe dist/
+          Copy-Item gui/windows/DoubletakeGui/README.md dist/GUI-README.md
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist-pkg -Force | Out-Null
+          $zipPath = 'dist-pkg/doubletake-windows-x86_64.zip'
+          Compress-Archive -Path 'dist/*' -DestinationPath $zipPath -Force
+          if (-not (Test-Path $zipPath)) {
+            throw "ZIP package not found: $zipPath"
+          }
+          $item = Get-Item $zipPath
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash
+          Write-Host "Packaged $($item.Name) ($($item.Length) bytes), SHA256=$hash"
+
       - uses: actions/upload-artifact@v7
         with:
           name: doubletake-windows-x86_64
-          path: dist/*
+          path: dist-pkg/doubletake-windows-x86_64.zip
+          compression-level: 0
           if-no-files-found: error
