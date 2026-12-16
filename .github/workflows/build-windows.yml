@@ -83,14 +83,24 @@ jobs:
       - name: Build DoubletakeGui.exe
         shell: pwsh
         run: |
-          dotnet publish gui/windows/DoubletakeGui/DoubletakeGui.csproj `
-            -c Release `
-            -r win-x64 `
-            --self-contained false `
-            -p:PublishSingleFile=true `
-            -p:DebugType=none `
-            -p:DebugSymbols=false `
-            -o dist-gui
+          Push-Location gui/windows/DoubletakeGui
+          try {
+            dotnet --version
+            dotnet publish DoubletakeGui.csproj `
+              -c Release `
+              -r win-x64 `
+              --self-contained false `
+              -p:PublishSingleFile=true `
+              -p:DebugType=none `
+              -p:DebugSymbols=false `
+              -o ../../../dist-gui
+            if ($LASTEXITCODE -ne 0) {
+              throw "dotnet publish failed with exit code $LASTEXITCODE"
+            }
+          }
+          finally {
+            Pop-Location
+          }
           Copy-Item dist-gui/DoubletakeGui.exe dist/
           Copy-Item gui/windows/DoubletakeGui/README.md dist/GUI-README.md
 
