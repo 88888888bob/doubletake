@@ -9,6 +9,7 @@
     <AssemblyName>DoubletakeGui</AssemblyName>
     <RootNamespace>DoubletakeGui</RootNamespace>
     <ApplicationTitle>Doubletake</ApplicationTitle>
+    <Version>1.0.0</Version>
   </PropertyGroup>
 
 </Project>
