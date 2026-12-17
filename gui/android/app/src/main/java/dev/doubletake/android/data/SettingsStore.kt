@@ -13,6 +13,8 @@ data class PersistedSettings(
     val options: MirrorOptions = MirrorOptions(),
     val volumePercent: Int = DEFAULT_VOLUME_PERCENT,
     val isMuted: Boolean = false,
+    val isCameraPreviewEnabled: Boolean = true,
+    val isCameraPreviewMirrored: Boolean = false,
     val favoriteKeys: Set<String> = emptySet(),
     val deviceAliases: Map<String, String> = emptyMap(),
     val manualHost: String = "",
@@ -35,6 +37,8 @@ class SettingsStore(context: Context) {
         private const val KEY_DEBUG = "debug"
         private const val KEY_VOLUME_PERCENT = "volume_percent"
         private const val KEY_IS_MUTED = "is_muted"
+        private const val KEY_CAMERA_PREVIEW_ENABLED = "camera_preview_enabled"
+        private const val KEY_CAMERA_PREVIEW_MIRRORED = "camera_preview_mirrored"
         private const val KEY_FAVORITES = "favorite_keys"
         private const val KEY_ALIASES_JSON = "device_aliases_json"
         private const val KEY_MANUAL_HOST = "manual_host"
@@ -58,6 +62,8 @@ class SettingsStore(context: Context) {
             )
             val volumePercent = prefs.getInt(KEY_VOLUME_PERCENT, DEFAULT_VOLUME_PERCENT).coerceIn(0, 100)
             val isMuted = prefs.getBoolean(KEY_IS_MUTED, false)
+            val previewEnabled = prefs.getBoolean(KEY_CAMERA_PREVIEW_ENABLED, true)
+            val previewMirrored = prefs.getBoolean(KEY_CAMERA_PREVIEW_MIRRORED, false)
             val favorites = prefs.getStringSet(KEY_FAVORITES, emptySet())?.toSet() ?: emptySet()
             val aliases = parseAliases(prefs.getString(KEY_ALIASES_JSON, null))
             val manualHost = prefs.getString(KEY_MANUAL_HOST, "") ?: ""
@@ -73,6 +79,8 @@ class SettingsStore(context: Context) {
                 options = options,
                 volumePercent = volumePercent,
                 isMuted = isMuted,
+                isCameraPreviewEnabled = previewEnabled,
+                isCameraPreviewMirrored = previewMirrored,
                 favoriteKeys = favorites,
                 deviceAliases = aliases,
                 manualHost = manualHost,
@@ -106,6 +114,8 @@ class SettingsStore(context: Context) {
                 .putBoolean(KEY_DEBUG, settings.options.debug)
                 .putInt(KEY_VOLUME_PERCENT, settings.volumePercent.coerceIn(0, 100))
                 .putBoolean(KEY_IS_MUTED, settings.isMuted)
+                .putBoolean(KEY_CAMERA_PREVIEW_ENABLED, settings.isCameraPreviewEnabled)
+                .putBoolean(KEY_CAMERA_PREVIEW_MIRRORED, settings.isCameraPreviewMirrored)
                 .putStringSet(KEY_FAVORITES, settings.favoriteKeys.toSet())
                 .putString(KEY_ALIASES_JSON, aliasesJson)
                 .putString(KEY_MANUAL_HOST, settings.manualHost)

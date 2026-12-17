@@ -35,7 +35,7 @@ class CameraVideoEncoder(
     codecName: String,
     private val onEncodedUnit: (ByteArray, Long) -> Unit,
     private val onError: (Throwable) -> Unit,
-) : CameraPreviewBridge.Listener {
+) {
 
     companion object {
         private const val TAG = "CameraVideoEncoder"
@@ -115,8 +115,6 @@ class CameraVideoEncoder(
             cameraSurfaceTexture = st
             cameraTargetSurface = Surface(st)
 
-            CameraPreviewBridge.setListener(this)
-
             val camThread = HandlerThread("doubletake-cam2").apply { start() }
             cameraThread = camThread
             cameraHandler = Handler(camThread.looper)
@@ -177,7 +175,6 @@ class CameraVideoEncoder(
             releaseResources()
             return
         }
-        CameraPreviewBridge.setListener(null)
         runCatching { orientationListener?.disable() }
         orientationListener = null
 
@@ -201,14 +198,6 @@ class CameraVideoEncoder(
 
         releaseResources()
         Log.i(TAG, "CameraVideoEncoder stopped")
-    }
-
-    override fun onPreviewSurfaceAvailable(surface: Surface, width: Int, height: Int) {
-        glRenderer?.attachPreviewSurface(surface, width, height)
-    }
-
-    override fun onPreviewSurfaceDestroyed() {
-        glRenderer?.detachPreviewSurface()
     }
 
     private fun startOrientationObserver() {

@@ -258,13 +258,10 @@ class GlSurfaceRenderer(
         Log.i(TAG, "GlSurfaceRenderer released")
     }
 
-    private fun computeClockwiseRotation(): Int {
-        return if (isFrontCamera) {
-            (sensorOrientation + displayRotationDegrees) % 360
-        } else {
-            (sensorOrientation - displayRotationDegrees + 360) % 360
-        }
-    }
+    // Camera2 HAL sets buffer transform on SurfaceTexture so texMatrix already aligns
+    // frames to the device's natural portrait orientation (displayRotationDegrees = 0).
+    // Only additional device rotation needs to be compensated here.
+    private fun computeClockwiseRotation(): Int = displayRotationDegrees
 
     private fun drawToSurface(
         dstW: Int,
@@ -276,9 +273,13 @@ class GlSurfaceRenderer(
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
+        // Base portrait orientation already swaps srcWidth/srcHeight when sensorOrientation is 90/270.
+        val sensorSwaps = sensorOrientation == 90 || sensorOrientation == 270
+        val naturalW = (if (sensorSwaps) srcHeight else srcWidth).toFloat()
+        val naturalH = (if (sensorSwaps) srcWidth else srcHeight).toFloat()
         val rotatedSwap = cwRotation == 90 || cwRotation == 270
-        val effW = (if (rotatedSwap) srcHeight else srcWidth).toFloat()
-        val effH = (if (rotatedSwap) srcWidth else srcHeight).toFloat()
+        val effW = if (rotatedSwap) naturalH else naturalW
+        val effH = if (rotatedSwap) naturalW else naturalH
         val srcAspect = effW / effH.coerceAtLeast(1f)
         val dstAspect = dstW.toFloat() / dstH.toFloat().coerceAtLeast(1f)
 

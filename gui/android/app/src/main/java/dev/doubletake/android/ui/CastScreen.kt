@@ -1,7 +1,7 @@
 package dev.doubletake.android.ui
 
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.graphics.SurfaceTexture
+import android.view.TextureView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -39,6 +40,8 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
@@ -49,6 +52,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,6 +65,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,20 +77,30 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import dev.doubletake.android.capture.CameraPreviewBridge
+import dev.doubletake.android.capture.CameraLocalPreview
 import dev.doubletake.android.model.AirPlayReceiver
 import dev.doubletake.android.model.AudioSourceMode
 import dev.doubletake.android.model.MirrorState
 import dev.doubletake.android.model.VideoSourceMode
 import dev.doubletake.android.ui.theme.DoubletakeColors
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 @Composable
 fun CastScreen(
     state: MainUiState,
+    hasCameraPermission: Boolean,
+    isAppResumed: Boolean,
+    localPreview: CameraLocalPreview,
+    previewActive: Boolean,
+    previewStatusText: String,
+    onRequestCameraPermission: () -> Unit,
+    onToggleCameraPreview: () -> Unit,
+    onToggleCameraPreviewMirrored: () -> Unit,
     onStartCast: () -> Unit,
     onStopCast: () -> Unit,
     onReopenCredential: () -> Unit,
@@ -106,7 +121,7 @@ fun CastScreen(
     modifier: Modifier = Modifier,
 ) {
     val active = state.mirrorState != MirrorState.IDLE && state.mirrorState != MirrorState.ERROR
-    val showCameraPreview = active && state.options.videoSourceMode == VideoSourceMode.CAMERA
+    val isCameraMode = state.options.videoSourceMode == VideoSourceMode.CAMERA
 
     Column(
         modifier = modifier
@@ -123,14 +138,6 @@ fun CastScreen(
             onReopenCredential = onReopenCredential,
         )
 
-        if (showCameraPreview) {
-            CameraPreviewCard(
-                camerasCount = state.cameras.size,
-                activeCameraLabel = state.cameras.firstOrNull { it.id == state.options.cameraId }?.label ?: "摄像头",
-                onSwitchCamera = onSwitchNextCamera,
-            )
-        }
-
         CaptureSourceCard(
             state = state,
             active = active,
@@ -139,6 +146,22 @@ fun CastScreen(
             onRefreshCameras = onRefreshCameras,
             onAudioSourceChange = onAudioSourceChange,
         )
+
+        if (isCameraMode) {
+            CameraLocalPreviewCard(
+                state = state,
+                active = active,
+                hasCameraPermission = hasCameraPermission,
+                isAppResumed = isAppResumed,
+                localPreview = localPreview,
+                previewActive = previewActive,
+                previewStatusText = previewStatusText,
+                onRequestCameraPermission = onRequestCameraPermission,
+                onTogglePreview = onToggleCameraPreview,
+                onToggleMirrored = onToggleCameraPreviewMirrored,
+                onSwitchCamera = onSwitchNextCamera,
+            )
+        }
 
         AudioControlCard(
             volumePercent = state.volumePercent,
@@ -315,18 +338,70 @@ private fun StatBadge(text: String) {
 }
 
 @Composable
-private fun CameraPreviewCard(
-    camerasCount: Int,
-    activeCameraLabel: String,
+private fun CameraLocalPreviewCard(
+    state: MainUiState,
+    active: Boolean,
+    hasCameraPermission: Boolean,
+    isAppResumed: Boolean,
+    localPreview: CameraLocalPreview,
+    previewActive: Boolean,
+    previewStatusText: String,
+    onRequestCameraPermission: () -> Unit,
+    onTogglePreview: () -> Unit,
+    onToggleMirrored: () -> Unit,
     onSwitchCamera: () -> Unit,
 ) {
-    var attachedSurface by remember { mutableStateOf<android.view.Surface?>(null) }
+    val selectedCamera = state.cameras.firstOrNull { it.id == state.options.cameraId }
+        ?: state.cameras.firstOrNull()
+    val shouldRunPreview = !active &&
+        state.isCameraPreviewEnabled &&
+        hasCameraPermission &&
+        isAppResumed &&
+        selectedCamera != null
+
+    var availableTextureView by remember { mutableStateOf<TextureView?>(null) }
+    var surfaceAvailableCount by remember { mutableStateOf(0) }
 
     DisposableEffect(Unit) {
         onDispose {
-            attachedSurface?.let { CameraPreviewBridge.detachSurface(it) }
-            attachedSurface = null
+            localPreview.stopBlocking()
         }
+    }
+
+    LaunchedEffect(
+        shouldRunPreview,
+        selectedCamera?.id,
+        surfaceAvailableCount,
+    ) {
+        val tv = availableTextureView
+        if (!shouldRunPreview || tv == null || !tv.isAvailable || selectedCamera == null) {
+            localPreview.stopBlocking()
+            return@LaunchedEffect
+        }
+        // Delay slightly so previous CameraDevice (e.g. from ending cast or switching lens) settles cleanly.
+        delay(250)
+        localPreview.start(
+            cameraId = selectedCamera.id,
+            cameraLabel = selectedCamera.label,
+            textureView = tv,
+            mirrored = state.isCameraPreviewMirrored,
+        )
+    }
+
+    LaunchedEffect(state.isCameraPreviewMirrored, previewActive) {
+        val tv = availableTextureView
+        if (shouldRunPreview && previewActive && tv != null && tv.isAvailable) {
+            localPreview.updateTransform(tv, state.isCameraPreviewMirrored)
+        }
+    }
+
+    val headerStatus = when {
+        active -> "投屏中，已暂停本地预览（优先保障投屏）"
+        !state.isCameraPreviewEnabled -> "本地预览已关闭"
+        !hasCameraPermission -> "需要相机权限以开启本地预览"
+        selectedCamera == null -> "未检测到可用摄像头"
+        !isAppResumed -> "页面已暂停，已释放本地预览"
+        else -> previewStatusText
     }
 
     Card(
@@ -335,25 +410,54 @@ private fun CameraPreviewCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "摄像头实时画面 · $activeCameraLabel",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
+                    text = headerStatus,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
-                if (camerasCount > 1) {
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = state.isCameraPreviewMirrored,
+                    onClick = onToggleMirrored,
+                    enabled = !active,
+                    leadingIcon = { Icon(Icons.Default.Flip, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("镜像") },
+                )
+                OutlinedButton(
+                    onClick = onTogglePreview,
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(
+                        imageVector = if (state.isCameraPreviewEnabled) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (state.isCameraPreviewEnabled) "关闭预览" else "开启预览")
+                }
+                if (active && state.cameras.size > 1) {
                     FilledTonalButton(
                         onClick = onSwitchCamera,
                         shape = RoundedCornerShape(10.dp),
                     ) {
-                        Icon(Icons.Default.Cameraswitch, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Cameraswitch, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("切换镜头")
+                        Text("切镜头")
                     }
                 }
             }
@@ -363,41 +467,69 @@ private fun CameraPreviewCard(
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color.Black),
+                    .background(Color(0xFF0F172A)),
+                contentAlignment = Alignment.Center,
             ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        SurfaceView(ctx).apply {
-                            holder.addCallback(object : SurfaceHolder.Callback {
-                                override fun surfaceCreated(holder: SurfaceHolder) {
-                                    attachedSurface = holder.surface
-                                    val frame = holder.surfaceFrame
-                                    if (frame.width() > 0 && frame.height() > 0) {
-                                        CameraPreviewBridge.attachSurface(holder.surface, frame.width(), frame.height())
+                if (shouldRunPreview) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(
+                                        surface: SurfaceTexture,
+                                        width: Int,
+                                        height: Int,
+                                    ) {
+                                        availableTextureView = this@apply
+                                        surfaceAvailableCount += 1
                                     }
-                                }
 
-                                override fun surfaceChanged(
-                                    holder: SurfaceHolder,
-                                    format: Int,
-                                    width: Int,
-                                    height: Int,
-                                ) {
-                                    attachedSurface = holder.surface
-                                    CameraPreviewBridge.attachSurface(holder.surface, width, height)
-                                }
-
-                                override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                    CameraPreviewBridge.detachSurface(holder.surface)
-                                    if (attachedSurface === holder.surface) {
-                                        attachedSurface = null
+                                    override fun onSurfaceTextureSizeChanged(
+                                        surface: SurfaceTexture,
+                                        width: Int,
+                                        height: Int,
+                                    ) {
+                                        localPreview.updateTransform(this@apply, state.isCameraPreviewMirrored)
                                     }
+
+                                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                        if (availableTextureView === this@apply) {
+                                            availableTextureView = null
+                                        }
+                                        localPreview.stopBlocking()
+                                        return true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
                                 }
-                            })
+                            }
+                        },
+                    )
+                }
+
+                if (!shouldRunPreview || !previewActive) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(16.dp),
+                    ) {
+                        Text(
+                            text = headerStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFCBD5E1),
+                            textAlign = TextAlign.Center,
+                        )
+                        if (!active && state.isCameraPreviewEnabled && !hasCameraPermission) {
+                            FilledTonalButton(
+                                onClick = onRequestCameraPermission,
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("授予相机权限")
+                            }
                         }
-                    },
-                )
+                    }
+                }
             }
         }
     }
@@ -435,7 +567,6 @@ private fun CaptureSourceCard(
                 }
             }
 
-            // 视频源切换（投屏过程中锁定模式，避免底层采集类型冲突）
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "视频源" + if (active) "（投屏中不可切换模式）" else "",
@@ -465,7 +596,6 @@ private fun CaptureSourceCard(
                 }
             }
 
-            // 摄像头列表下拉选择器
             if (isCameraMode) {
                 if (state.cameras.isEmpty()) {
                     Surface(
@@ -517,7 +647,6 @@ private fun CaptureSourceCard(
                 }
             }
 
-            // 音频源切换
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "音频源 (ALAC)" + if (isCameraMode) " · 摄像头模式支持麦克风或禁用" else "",

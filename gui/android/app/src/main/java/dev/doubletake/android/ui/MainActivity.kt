@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.ListAlt
@@ -42,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,9 +56,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.doubletake.android.R
+import dev.doubletake.android.capture.CameraLocalPreview
 import dev.doubletake.android.model.AudioSourceMode
 import dev.doubletake.android.model.MirrorState
 import dev.doubletake.android.model.VideoSourceMode
@@ -86,7 +95,61 @@ class MainActivity : ComponentActivity() {
 fun DoubletakeApp(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var currentTab by rememberSaveable { mutableStateOf(AppTab.CAST) }
+
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var isAppResumed by remember { mutableStateOf(true) }
+    var previewActive by remember { mutableStateOf(false) }
+    var previewStatusText by remember { mutableStateOf("等待摄像头就绪") }
+
+    val localPreview = remember(context) {
+        CameraLocalPreview(context) { active, text ->
+            previewActive = active
+            previewStatusText = text
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, localPreview) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isAppResumed = true
+                    hasCameraPermission = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA,
+                    ) == PackageManager.PERMISSION_GRANTED
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isAppResumed = false
+                    localPreview.stopBlocking()
+                    previewActive = false
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            localPreview.stopBlocking()
+        }
+    }
+
+    val previewPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasCameraPermission = granted
+        if (granted) {
+            viewModel.refreshCameras()
+        } else {
+            Toast.makeText(context, "未授予相机权限，无法开启本地预览", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -98,10 +161,18 @@ fun DoubletakeApp(viewModel: MainViewModel) {
     }
 
     val launchScreenOrCameraAfterPermission: () -> Unit = {
+        hasCameraPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
         val target = viewModel.resolveTargetReceiver()
         if (target != null) {
             if (state.options.videoSourceMode == VideoSourceMode.CAMERA) {
-                if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                if (hasCameraPermission) {
+                    // Release local preview camera device synchronously before starting foreground cast.
+                    localPreview.stopBlocking()
+                    previewActive = false
+                    previewStatusText = "投屏中，已暂停本地预览（优先保障投屏）"
                     viewModel.refreshCameras()
                     viewModel.startCameraMirroring()
                 } else {
@@ -165,6 +236,13 @@ fun DoubletakeApp(viewModel: MainViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.app_logo),
+                            contentDescription = "Doubletake Logo",
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(6.dp)),
+                        )
                         Text("Doubletake AirPlay", fontWeight = FontWeight.Bold)
                         Box(
                             modifier = Modifier
@@ -188,7 +266,13 @@ fun DoubletakeApp(viewModel: MainViewModel) {
                 AppTab.entries.forEach { tab ->
                     NavigationBarItem(
                         selected = currentTab == tab,
-                        onClick = { currentTab = tab },
+                        onClick = {
+                            if (tab != AppTab.CAST) {
+                                localPreview.stopBlocking()
+                                previewActive = false
+                            }
+                            currentTab = tab
+                        },
                         icon = { Icon(tab.icon, contentDescription = tab.label) },
                         label = { Text(tab.label) },
                     )
@@ -204,6 +288,16 @@ fun DoubletakeApp(viewModel: MainViewModel) {
             when (currentTab) {
                 AppTab.CAST -> CastScreen(
                     state = state,
+                    hasCameraPermission = hasCameraPermission,
+                    isAppResumed = isAppResumed,
+                    localPreview = localPreview,
+                    previewActive = previewActive,
+                    previewStatusText = previewStatusText,
+                    onRequestCameraPermission = {
+                        previewPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    },
+                    onToggleCameraPreview = viewModel::toggleCameraPreview,
+                    onToggleCameraPreviewMirrored = viewModel::toggleCameraPreviewMirrored,
                     onStartCast = requestStartMirror,
                     onStopCast = viewModel::stopMirroring,
                     onReopenCredential = viewModel::reopenCredentialPrompt,

@@ -49,6 +49,8 @@ data class MainUiState(
     val deviceAliases: Map<String, String> = emptyMap(),
     val cameras: List<CameraDeviceOption> = emptyList(),
     val options: MirrorOptions = MirrorOptions(),
+    val isCameraPreviewEnabled: Boolean = true,
+    val isCameraPreviewMirrored: Boolean = false,
     val volumePercent: Int = DEFAULT_VOLUME_PERCENT,
     val isMuted: Boolean = false,
     val isScanning: Boolean = false,
@@ -115,6 +117,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return MainUiState(
             cameras = cameras,
             options = options,
+            isCameraPreviewEnabled = persisted.isCameraPreviewEnabled,
+            isCameraPreviewMirrored = persisted.isCameraPreviewMirrored,
             volumePercent = persisted.volumePercent,
             isMuted = persisted.isMuted,
             favoriteKeys = persisted.favoriteKeys,
@@ -295,6 +299,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mode
             }
             val next = state.copy(options = state.options.copy(audioSourceMode = resolved))
+            persist(next)
+            next
+        }
+    }
+
+    fun toggleCameraPreview() {
+        _uiState.update { state ->
+            val next = state.copy(isCameraPreviewEnabled = !state.isCameraPreviewEnabled)
+            persist(next)
+            next
+        }
+    }
+
+    fun toggleCameraPreviewMirrored() {
+        _uiState.update { state ->
+            val next = state.copy(isCameraPreviewMirrored = !state.isCameraPreviewMirrored)
             persist(next)
             next
         }
@@ -484,6 +504,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 options = state.options,
                 volumePercent = state.volumePercent,
                 isMuted = state.isMuted,
+                isCameraPreviewEnabled = state.isCameraPreviewEnabled,
+                isCameraPreviewMirrored = state.isCameraPreviewMirrored,
                 favoriteKeys = state.favoriteKeys,
                 deviceAliases = state.deviceAliases,
                 manualHost = state.manualHost,
