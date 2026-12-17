@@ -121,9 +121,9 @@ public partial class MainWindow : Window
 
     private void OnLogEntriesChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        if (e.Action == NotifyCollectionChangedAction.Add && LogListBox.Items.Count > 0)
+        if (e.Action == NotifyCollectionChangedAction.Add && LogTextBox.SelectionLength == 0)
         {
-            LogListBox.ScrollIntoView(LogListBox.Items[^1]);
+            LogTextBox.ScrollToEnd();
         }
     }
 }

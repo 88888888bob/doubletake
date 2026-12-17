@@ -80,6 +80,7 @@ public sealed class MainViewModel : ViewModelBase
     public ObservableCollection<DeviceInfo> Devices { get; } = [];
     public ObservableCollection<StreamInfo> Streams { get; } = [];
     public ObservableCollection<string> LogEntries => _logger.Entries;
+    public string LogText => string.Join(Environment.NewLine, _logger.Entries);
 
     public event Func<CredentialPromptRequest, Task<string?>>? CredentialRequested;
     public event Func<DeviceInfo, string?>? RenameDeviceRequested;
@@ -465,6 +466,7 @@ public sealed class MainViewModel : ViewModelBase
     public RelayCommand ClearSearchCommand { get; }
     public RelayCommand BrowseExeCommand { get; }
     public RelayCommand ClearLogsCommand { get; }
+    public RelayCommand CopyLogsCommand { get; }
     public RelayCommand OpenLogFolderCommand { get; }
     public RelayCommand ToggleCameraPreviewCommand { get; }
 
@@ -538,8 +540,15 @@ public sealed class MainViewModel : ViewModelBase
         ClearSearchCommand = new RelayCommand(() => DeviceSearchText = string.Empty, () => !string.IsNullOrWhiteSpace(DeviceSearchText));
         BrowseExeCommand = new RelayCommand(BrowseExe);
         ClearLogsCommand = new RelayCommand(() => _logger.ClearUiEntries());
+        CopyLogsCommand = new RelayCommand(CopyLogs, () => _logger.Entries.Count > 0);
         OpenLogFolderCommand = new RelayCommand(OpenLogFolder);
         ToggleCameraPreviewCommand = new RelayCommand(() => IsCameraPreviewEnabled = !IsCameraPreviewEnabled);
+
+        _logger.Entries.CollectionChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(LogText));
+            CopyLogsCommand.RaiseCanExecuteChanged();
+        };
 
         _pollTimer = new DispatcherTimer
         {
@@ -1729,6 +1738,26 @@ public sealed class MainViewModel : ViewModelBase
             DoubletakePath = picked;
             _logger.Info($"用户选择 doubletake.exe: {picked}");
             StatusBanner = $"已选择可执行文件：{picked}";
+        }
+    }
+
+    private void CopyLogs()
+    {
+        var text = LogText;
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(text);
+            StatusBanner = "已复制运行日志到剪贴板。";
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("复制运行日志到剪贴板失败", ex);
+            StatusBanner = $"复制日志失败：{ex.Message}";
         }
     }
 

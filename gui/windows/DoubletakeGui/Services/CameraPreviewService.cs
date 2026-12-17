@@ -274,13 +274,7 @@ public sealed class CameraPreviewService : IDisposable
                 // 忽略停止阶段异常
             }
 
-            ReleaseComObject(control);
-            ReleaseComObject(grabber);
-            ReleaseComObject(nullRenderer);
-            ReleaseComObject(grabberFilter);
-            ReleaseComObject(sourceFilter);
-            ReleaseComObject(builder);
-            ReleaseComObject(graph);
+            ReleaseComObjectsUnique(control, grabber, nullRenderer, grabberFilter, sourceFilter, builder, graph);
             _logger.Info($"摄像头预览已停止并释放资源: name={cameraName}");
         }
     }
@@ -397,9 +391,9 @@ public sealed class CameraPreviewService : IDisposable
                     try
                     {
                         moniker.BindToStorage(bindCtx, null, ref bagGuid, out object bagObj);
-                        if (bagObj is IPropertyBag bag)
+                        try
                         {
-                            try
+                            if (bagObj is IPropertyBag bag)
                             {
                                 if (bag.Read("FriendlyName", out object fnObj, IntPtr.Zero) == 0 && fnObj is string fn)
                                 {
@@ -410,9 +404,13 @@ public sealed class CameraPreviewService : IDisposable
                                     devicePath = dp;
                                 }
                             }
-                            finally
+                        }
+                        finally
+                        {
+                            // OBS 等软件虚拟摄像头的 IPropertyBag 与 IMoniker 可能共享同一个底层 RCW，禁止误释放 moniker
+                            if (bagObj is not null && !ReferenceEquals(bagObj, moniker))
                             {
-                                ReleaseComObject(bag);
+                                ReleaseComObject(bagObj);
                             }
                         }
                     }
@@ -473,11 +471,30 @@ public sealed class CameraPreviewService : IDisposable
         }
     }
 
+    private static void ReleaseComObjectsUnique(params object?[] objects)
+    {
+        var released = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        foreach (var obj in objects)
+        {
+            if (obj is not null && released.Add(obj))
+            {
+                ReleaseComObject(obj);
+            }
+        }
+    }
+
     private static void ReleaseComObject(object? obj)
     {
         if (obj is not null && Marshal.IsComObject(obj))
         {
-            Marshal.FinalReleaseComObject(obj);
+            try
+            {
+                Marshal.FinalReleaseComObject(obj);
+            }
+            catch
+            {
+                // 忽略已分离或跨单元的 RCW 释放异常
+            }
         }
     }
 
