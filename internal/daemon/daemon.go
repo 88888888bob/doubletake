@@ -484,7 +484,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	defer releaseInstanceLock(instanceLock)
-	defer d.Shutdown()
 
 	if err := removeStaleSocket(d.cfg.SocketPath); err != nil {
 		return err
@@ -494,6 +493,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", d.cfg.SocketPath, err)
 	}
+	defer d.Shutdown()
 	// Owner-only permissions
 	if err := os.Chmod(d.cfg.SocketPath, 0700); err != nil {
 		ln.Close()

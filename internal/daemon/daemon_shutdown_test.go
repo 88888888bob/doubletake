@@ -75,7 +75,7 @@ func TestDaemonShutdownViaClient(t *testing.T) {
 		t.Fatal("daemon did not exit after shutdown command")
 	}
 
-	if _, statErr := os.Stat(socketPath); !os.IsNotExist(statErr) {
+	if _, statErr := os.Lstat(socketPath); !os.IsNotExist(statErr) {
 		t.Fatalf("socket %s still exists after shutdown (statErr=%v)", socketPath, statErr)
 	}
 }
