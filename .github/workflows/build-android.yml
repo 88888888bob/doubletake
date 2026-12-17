@@ -3,12 +3,12 @@ name: Build Android APK
 on:
   push:
     branches:
-      - feat/android-client
-      - dev
+      - main
+      - 'feat/android-*'
   pull_request:
     branches:
-      - dev
       - main
+      - 'feat/android-*'
   workflow_dispatch:
 
 permissions:

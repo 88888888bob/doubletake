@@ -2,6 +2,27 @@ name: Build Windows EXE
 
 on:
   push:
+    branches:
+      - main
+      - dev
+      - 'feat/windows-*'
+    tags:
+      - 'v*'
+    paths-ignore:
+      - 'gui/android/**'
+      - 'mobile/androidcore/**'
+      - 'scripts/build-android-core.sh'
+      - '.github/workflows/build-android.yml'
+  pull_request:
+    branches:
+      - main
+      - dev
+      - 'feat/windows-*'
+    paths-ignore:
+      - 'gui/android/**'
+      - 'mobile/androidcore/**'
+      - 'scripts/build-android-core.sh'
+      - '.github/workflows/build-android.yml'
   workflow_dispatch:
 
 permissions:
