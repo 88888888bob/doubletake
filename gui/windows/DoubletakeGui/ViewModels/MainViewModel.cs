@@ -35,6 +35,8 @@ public sealed class MainViewModel : ViewModelBase
     private string _statusBanner = "就绪：请先确认 doubletake.exe 路径并启动守护进程。";
     private bool _isBusy;
     private CaptureDisplay? _selectedDisplay;
+    private CaptureCamera? _selectedCamera;
+    private AudioInputDevice? _selectedMic;
     private DeviceInfo? _selectedDevice;
     private StreamInfo? _selectedStream;
     private string _manualTargetIp = string.Empty;
@@ -42,14 +44,23 @@ public sealed class MainViewModel : ViewModelBase
     private bool _isCredentialDialogOpen;
     private int _pollTickCount;
     private string _lastDisplaysSignature = string.Empty;
+    private string _lastCamerasSignature = string.Empty;
+    private string _lastMicsSignature = string.Empty;
     private string _lastDevicesSignature = string.Empty;
     private int _volumePercent = 80;
+    private string _videoSourceMode = "display";
+    private string _audioSourceMode = "monitor";
+    private string _savedCameraSelector = string.Empty;
+    private string _savedMicSelector = string.Empty;
     private string _resolution = "max";
     private int _fps = 30;
     private bool _noAudio;
     private bool _debugLogging;
+    private bool _suppressSave;
 
     public ObservableCollection<CaptureDisplay> Displays { get; } = [];
+    public ObservableCollection<CaptureCamera> Cameras { get; } = [];
+    public ObservableCollection<AudioInputDevice> Microphones { get; } = [];
     public ObservableCollection<DeviceInfo> Devices { get; } = [];
     public ObservableCollection<StreamInfo> Streams { get; } = [];
     public ObservableCollection<string> LogEntries => _logger.Entries;
@@ -120,6 +131,137 @@ public sealed class MainViewModel : ViewModelBase
                 SaveSettings();
             }
         }
+    }
+
+    public CaptureCamera? SelectedCamera
+    {
+        get => _selectedCamera;
+        set
+        {
+            if (SetProperty(ref _selectedCamera, value))
+            {
+                if (value is not null)
+                {
+                    _savedCameraSelector = value.EffectiveSelector;
+                }
+                SaveSettings();
+                RefreshCommandStates();
+            }
+        }
+    }
+
+    public AudioInputDevice? SelectedMic
+    {
+        get => _selectedMic;
+        set
+        {
+            if (SetProperty(ref _selectedMic, value))
+            {
+                if (value is not null)
+                {
+                    _savedMicSelector = value.EffectiveSelector;
+                }
+                SaveSettings();
+                RefreshCommandStates();
+            }
+        }
+    }
+
+    public bool IsDisplayMode
+    {
+        get => string.Equals(_videoSourceMode, "display", StringComparison.OrdinalIgnoreCase);
+        set
+        {
+            if (value)
+            {
+                SetVideoSourceMode("display");
+            }
+        }
+    }
+
+    public bool IsCameraMode
+    {
+        get => string.Equals(_videoSourceMode, "camera", StringComparison.OrdinalIgnoreCase);
+        set
+        {
+            if (value)
+            {
+                SetVideoSourceMode("camera");
+            }
+        }
+    }
+
+    public bool HasCameras => Cameras.Count > 0;
+    public bool ShowNoCameraHint => IsCameraMode && Cameras.Count == 0;
+
+    public bool IsSystemAudioMode
+    {
+        get => string.Equals(_audioSourceMode, "monitor", StringComparison.OrdinalIgnoreCase);
+        set
+        {
+            if (value)
+            {
+                SetAudioSourceMode("monitor");
+            }
+        }
+    }
+
+    public bool IsMicAudioMode
+    {
+        get => string.Equals(_audioSourceMode, "mic", StringComparison.OrdinalIgnoreCase);
+        set
+        {
+            if (value)
+            {
+                SetAudioSourceMode("mic");
+            }
+        }
+    }
+
+    public bool IsNoAudioMode
+    {
+        get => string.Equals(_audioSourceMode, "none", StringComparison.OrdinalIgnoreCase);
+        set
+        {
+            if (value)
+            {
+                SetAudioSourceMode("none");
+            }
+        }
+    }
+
+    public bool HasMicrophones => Microphones.Count > 0;
+    public bool ShowNoMicHint => IsMicAudioMode && Microphones.Count == 0;
+
+    private void SetVideoSourceMode(string mode)
+    {
+        if (string.Equals(_videoSourceMode, mode, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+        _videoSourceMode = mode;
+        OnPropertyChanged(nameof(IsDisplayMode));
+        OnPropertyChanged(nameof(IsCameraMode));
+        OnPropertyChanged(nameof(ShowNoCameraHint));
+        SaveSettings();
+        RefreshCommandStates();
+    }
+
+    private void SetAudioSourceMode(string mode)
+    {
+        if (string.Equals(_audioSourceMode, mode, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+        _audioSourceMode = mode;
+        _noAudio = string.Equals(mode, "none", StringComparison.OrdinalIgnoreCase);
+        OnPropertyChanged(nameof(IsSystemAudioMode));
+        OnPropertyChanged(nameof(IsMicAudioMode));
+        OnPropertyChanged(nameof(IsNoAudioMode));
+        OnPropertyChanged(nameof(NoAudio));
+        OnPropertyChanged(nameof(ShowNoMicHint));
+        SaveSettings();
+        RefreshCommandStates();
     }
 
     public DeviceInfo? SelectedDevice
@@ -217,7 +359,7 @@ public sealed class MainViewModel : ViewModelBase
         {
             if (SetProperty(ref _noAudio, value))
             {
-                SaveSettings();
+                SetAudioSourceMode(value ? "none" : "monitor");
             }
         }
     }
@@ -236,6 +378,7 @@ public sealed class MainViewModel : ViewModelBase
 
     public AsyncRelayCommand ToggleDaemonCommand { get; }
     public AsyncRelayCommand RefreshDisplaysCommand { get; }
+    public AsyncRelayCommand RefreshSourcesCommand { get; }
     public AsyncRelayCommand DiscoverDevicesCommand { get; }
     public AsyncRelayCommand ConnectCommand { get; }
     public AsyncRelayCommand SubmitCredentialManualCommand { get; }
@@ -257,32 +400,53 @@ public sealed class MainViewModel : ViewModelBase
         _settingsStore = settingsStore;
         _cli = cli;
 
-        var saved = _settingsStore.Load();
-        _doubletakePath = _cli.ResolveDefaultExePath(saved.DoubletakeExePath);
-        _resolution = string.IsNullOrWhiteSpace(saved.Resolution) ? "max" : saved.Resolution;
-        _fps = saved.Fps > 0 ? saved.Fps : 30;
-        _noAudio = saved.NoAudio;
-        _debugLogging = saved.DebugLogging;
-
-        foreach (var fav in saved.FavoriteDeviceNames)
+        _suppressSave = true;
+        try
         {
-            if (!string.IsNullOrWhiteSpace(fav))
+            var saved = _settingsStore.Load();
+            _doubletakePath = _cli.ResolveDefaultExePath(saved.DoubletakeExePath);
+            _videoSourceMode = string.Equals(saved.VideoSourceMode, "camera", StringComparison.OrdinalIgnoreCase)
+                ? "camera"
+                : "display";
+            _savedCameraSelector = saved.CameraSelector ?? string.Empty;
+            _audioSourceMode = saved.AudioSourceMode switch
             {
-                _favoriteNames.Add(fav.Trim());
-            }
-        }
-        foreach (var kv in saved.DeviceAliases)
-        {
-            if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
-            {
-                _deviceAliases[kv.Key.Trim()] = kv.Value.Trim();
-            }
-        }
+                "mic" => "mic",
+                "none" => "none",
+                "monitor" => "monitor",
+                _ => saved.NoAudio ? "none" : "monitor"
+            };
+            _savedMicSelector = saved.MicSelector ?? string.Empty;
+            _resolution = string.IsNullOrWhiteSpace(saved.Resolution) ? "max" : saved.Resolution;
+            _fps = saved.Fps > 0 ? saved.Fps : 30;
+            _noAudio = string.Equals(_audioSourceMode, "none", StringComparison.OrdinalIgnoreCase);
+            _debugLogging = saved.DebugLogging;
 
-        SeedDefaultDisplays(saved.DisplaySelector);
+            foreach (var fav in saved.FavoriteDeviceNames)
+            {
+                if (!string.IsNullOrWhiteSpace(fav))
+                {
+                    _favoriteNames.Add(fav.Trim());
+                }
+            }
+            foreach (var kv in saved.DeviceAliases)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                {
+                    _deviceAliases[kv.Key.Trim()] = kv.Value.Trim();
+                }
+            }
+
+            SeedDefaultDisplays(saved.DisplaySelector);
+        }
+        finally
+        {
+            _suppressSave = false;
+        }
 
         ToggleDaemonCommand = new AsyncRelayCommand(ToggleDaemonAsync, _logger, () => !IsBusy && (IsDaemonRunning || IsFileValid));
-        RefreshDisplaysCommand = new AsyncRelayCommand(RefreshDisplaysAsync, _logger, () => !IsBusy && IsFileValid);
+        RefreshSourcesCommand = new AsyncRelayCommand(RefreshDisplaysAsync, _logger, () => !IsBusy && IsFileValid);
+        RefreshDisplaysCommand = RefreshSourcesCommand;
         DiscoverDevicesCommand = new AsyncRelayCommand(DiscoverDevicesAsync, _logger, () => !IsBusy && IsFileValid);
         ConnectCommand = new AsyncRelayCommand(ConnectAsync, _logger, CanConnect);
         SubmitCredentialManualCommand = new AsyncRelayCommand(SubmitCredentialManualAsync, _logger, () => !IsBusy && IsDaemonRunning && HasPendingCredential());
@@ -340,7 +504,7 @@ public sealed class MainViewModel : ViewModelBase
                 SelectedDisplay?.EffectiveSelector,
                 Resolution,
                 Fps,
-                NoAudio,
+                noAudio: false,
                 DebugLogging);
 
             if (!daemonResult.Success)
@@ -353,7 +517,7 @@ public sealed class MainViewModel : ViewModelBase
 
             IsDaemonRunning = true;
             ApplyStatusResponse(daemonResult.Data);
-            await RefreshDisplaysInternalAsync();
+            await RefreshSourcesInternalAsync();
             await DiscoverDevicesInternalAsync();
             StatusBanner = $"Daemon 已就绪（状态：{DaemonStateText}）。";
         }
@@ -403,7 +567,7 @@ public sealed class MainViewModel : ViewModelBase
             {
                 return;
             }
-            await RefreshDisplaysInternalAsync();
+            await RefreshSourcesInternalAsync();
         }
         finally
         {
@@ -411,42 +575,139 @@ public sealed class MainViewModel : ViewModelBase
         }
     }
 
-    private async Task RefreshDisplaysInternalAsync()
+    private async Task RefreshSourcesInternalAsync()
     {
-        var result = await _cli.GetDisplaysAsync(DoubletakePath);
-        if (!result.Success || result.Data is null)
+        var displaysTask = _cli.GetDisplaysAsync(DoubletakePath);
+        var camerasTask = _cli.GetCamerasAsync(DoubletakePath);
+        var micsTask = _cli.GetMicsAsync(DoubletakePath);
+        await Task.WhenAll(displaysTask, camerasTask, micsTask);
+
+        var displaysRes = await displaysTask;
+        var camerasRes = await camerasTask;
+        var micsRes = await micsTask;
+
+        if (displaysRes.Success && displaysRes.Data is not null)
         {
-            StatusBanner = $"刷新显示器失败：{result.ErrorMessage}";
-            return;
+            var prevSelector = SelectedDisplay?.EffectiveSelector ?? string.Empty;
+            ApplyDisplaysList(displaysRes.Data.Displays, prevSelector);
+            _lastDisplaysSignature = BuildDisplaysSignature(displaysRes.Data.Displays);
+        }
+        else
+        {
+            _logger.Warn($"刷新屏幕失败: {displaysRes.ErrorMessage}");
         }
 
-        var prevSelector = SelectedDisplay?.EffectiveSelector ?? string.Empty;
-        ApplyDisplaysList(result.Data.Displays, prevSelector);
-        _lastDisplaysSignature = BuildDisplaysSignature(result.Data.Displays);
+        if (camerasRes.Success && camerasRes.Data is not null)
+        {
+            var prevCam = SelectedCamera?.EffectiveSelector ?? _savedCameraSelector;
+            ApplyCamerasList(camerasRes.Data.Cameras, prevCam);
+            _lastCamerasSignature = BuildCamerasSignature(camerasRes.Data.Cameras);
+        }
+        else
+        {
+            _logger.Warn($"刷新摄像头失败: {camerasRes.ErrorMessage}");
+        }
 
-        StatusBanner = $"已识别 {result.Data.Displays.Count} 块活动显示器。";
+        if (micsRes.Success && micsRes.Data is not null)
+        {
+            var prevMic = SelectedMic?.EffectiveSelector ?? _savedMicSelector;
+            ApplyMicsList(micsRes.Data.Microphones, prevMic);
+            _lastMicsSignature = BuildMicsSignature(micsRes.Data.Microphones);
+        }
+        else
+        {
+            _logger.Warn($"刷新麦克风失败: {micsRes.ErrorMessage}");
+        }
+
+        var dCount = displaysRes.Data?.Displays.Count ?? 0;
+        var cCount = camerasRes.Data?.Cameras.Count ?? 0;
+        var mCount = micsRes.Data?.Microphones.Count ?? 0;
+        StatusBanner = $"已识别 {dCount} 块屏幕、{cCount} 个摄像头、{mCount} 个麦克风。";
     }
 
     private void ApplyDisplaysList(IReadOnlyList<CaptureDisplay> displays, string prevSelector)
     {
-        Displays.Clear();
-        Displays.Add(new CaptureDisplay { SelectorValue = string.Empty, CustomLabel = "默认（Daemon 配置 / 主屏）" });
-        Displays.Add(new CaptureDisplay { SelectorValue = "primary", CustomLabel = "主显示器 (primary)" });
-        Displays.Add(new CaptureDisplay { SelectorValue = "secondary", CustomLabel = "第一块副屏 (secondary)" });
-
-        foreach (var display in displays)
+        _suppressSave = true;
+        try
         {
-            Displays.Add(display);
-        }
+            Displays.Clear();
+            Displays.Add(new CaptureDisplay { SelectorValue = string.Empty, CustomLabel = "默认（Daemon 配置 / 主屏）" });
+            Displays.Add(new CaptureDisplay { SelectorValue = "primary", CustomLabel = "主显示器 (primary)" });
+            Displays.Add(new CaptureDisplay { SelectorValue = "secondary", CustomLabel = "第一块副屏 (secondary)" });
 
-        SelectedDisplay = Displays.FirstOrDefault(d =>
-            string.Equals(d.EffectiveSelector, prevSelector, StringComparison.OrdinalIgnoreCase))
-            ?? Displays.FirstOrDefault();
+            foreach (var display in displays)
+            {
+                Displays.Add(display);
+            }
+
+            SelectedDisplay = Displays.FirstOrDefault(d =>
+                string.Equals(d.EffectiveSelector, prevSelector, StringComparison.OrdinalIgnoreCase))
+                ?? Displays.FirstOrDefault();
+        }
+        finally
+        {
+            _suppressSave = false;
+        }
+    }
+
+    private void ApplyCamerasList(IReadOnlyList<CaptureCamera> cameras, string prevSelector)
+    {
+        _suppressSave = true;
+        try
+        {
+            Cameras.Clear();
+            foreach (var cam in cameras)
+            {
+                Cameras.Add(cam);
+            }
+
+            SelectedCamera = Cameras.FirstOrDefault(c =>
+                string.Equals(c.EffectiveSelector, prevSelector, StringComparison.OrdinalIgnoreCase))
+                ?? Cameras.FirstOrDefault();
+
+            OnPropertyChanged(nameof(HasCameras));
+            OnPropertyChanged(nameof(ShowNoCameraHint));
+        }
+        finally
+        {
+            _suppressSave = false;
+        }
+    }
+
+    private void ApplyMicsList(IReadOnlyList<AudioInputDevice> mics, string prevSelector)
+    {
+        _suppressSave = true;
+        try
+        {
+            Microphones.Clear();
+            foreach (var mic in mics)
+            {
+                Microphones.Add(mic);
+            }
+
+            SelectedMic = Microphones.FirstOrDefault(m =>
+                string.Equals(m.EffectiveSelector, prevSelector, StringComparison.OrdinalIgnoreCase))
+                ?? Microphones.FirstOrDefault(m => m.Default)
+                ?? Microphones.FirstOrDefault();
+
+            OnPropertyChanged(nameof(HasMicrophones));
+            OnPropertyChanged(nameof(ShowNoMicHint));
+        }
+        finally
+        {
+            _suppressSave = false;
+        }
     }
 
     private static string BuildDisplaysSignature(IEnumerable<CaptureDisplay> displays)
         => string.Join(";", displays.Select(d =>
             $"{d.Index}|{d.Id}|{d.Name}|{d.Primary}|{d.Width}x{d.Height}@{d.X},{d.Y}"));
+
+    private static string BuildCamerasSignature(IEnumerable<CaptureCamera> cameras)
+        => string.Join(";", cameras.Select(c => $"{c.Index}|{c.Id}|{c.Name}"));
+
+    private static string BuildMicsSignature(IEnumerable<AudioInputDevice> mics)
+        => string.Join(";", mics.Select(m => $"{m.Index}|{m.Id}|{m.Name}|{m.Default}"));
 
     private static string BuildDevicesSignature(IEnumerable<DeviceInfo> devices)
         => string.Join(";", devices
@@ -598,12 +859,51 @@ public sealed class MainViewModel : ViewModelBase
         var manual = ManualTargetIp.Trim();
         var target = !string.IsNullOrWhiteSpace(manual) ? manual : SelectedDevice?.Ip ?? string.Empty;
         var deviceId = string.IsNullOrWhiteSpace(manual) ? SelectedDevice?.DeviceId : null;
-        var displaySelector = SelectedDisplay?.EffectiveSelector;
+        var targetDevice = string.IsNullOrWhiteSpace(manual) ? SelectedDevice : null;
 
         if (string.IsNullOrWhiteSpace(target))
         {
             StatusBanner = "请先选择一台 AirPlay 设备或输入目标 IP。";
             return;
+        }
+
+        string? displaySelector = null;
+        string? cameraSelector = null;
+        if (IsCameraMode)
+        {
+            if (SelectedCamera is null)
+            {
+                StatusBanner = "未检测到可用摄像头，请接入摄像头后点击「刷新采集源」。";
+                return;
+            }
+            if (targetDevice?.AudioOnly == true)
+            {
+                StatusBanner = "纯音频接收端不支持摄像头投屏，请切换回屏幕投屏或选择视频设备。";
+                return;
+            }
+            cameraSelector = SelectedCamera.EffectiveSelector;
+        }
+        else
+        {
+            displaySelector = SelectedDisplay?.EffectiveSelector;
+        }
+
+        string? audioSource = null;
+        string? micSelector = null;
+        bool noAudio = IsNoAudioMode;
+        if (IsMicAudioMode)
+        {
+            if (SelectedMic is null)
+            {
+                StatusBanner = "未检测到可用麦克风，请接入麦克风后点击「刷新采集源」。";
+                return;
+            }
+            audioSource = "mic";
+            micSelector = SelectedMic.EffectiveSelector;
+        }
+        else if (IsSystemAudioMode)
+        {
+            audioSource = "monitor";
         }
 
         IsBusy = true;
@@ -615,8 +915,27 @@ public sealed class MainViewModel : ViewModelBase
             }
 
             _promptedPinTargets.Remove(target);
-            StatusBanner = $"正在连接 {target}（屏幕：{(string.IsNullOrWhiteSpace(displaySelector) ? "默认" : displaySelector)}）...";
-            var result = await _cli.ConnectAsync(DoubletakePath, target, displaySelector, deviceId, null);
+            var videoDesc = IsCameraMode
+                ? $"摄像头:{SelectedCamera?.Name ?? cameraSelector}"
+                : $"屏幕:{(string.IsNullOrWhiteSpace(displaySelector) ? "默认" : displaySelector)}";
+            var audioDesc = noAudio
+                ? "无音频"
+                : IsMicAudioMode ? $"麦克风:{SelectedMic?.Name ?? micSelector}" : "系统声音";
+
+            _logger.Info($"发起投屏连接: target={target}, video={videoDesc}, audio={audioDesc}");
+            StatusBanner = $"正在连接 {target}（{videoDesc} / {audioDesc}）...";
+
+            var result = await _cli.ConnectAsync(
+                DoubletakePath,
+                target,
+                displaySelector,
+                deviceId,
+                null,
+                cameraSelector,
+                audioSource,
+                micSelector,
+                noAudio);
+
             if (!result.Success)
             {
                 StatusBanner = $"连接失败：{result.ErrorMessage}";
@@ -626,7 +945,7 @@ public sealed class MainViewModel : ViewModelBase
             if (result.Data is not null)
             {
                 ApplyStatusResponse(result.Data);
-                StatusBanner = $"已向 {target} 发起投屏连接。";
+                StatusBanner = $"已向 {target} 发起投屏连接（{videoDesc} / {audioDesc}）。";
                 await CheckAndPromptCredentialAsync(result.Data);
             }
         }
@@ -774,7 +1093,7 @@ public sealed class MainViewModel : ViewModelBase
             SelectedDisplay?.EffectiveSelector,
             Resolution,
             Fps,
-            NoAudio,
+            noAudio: false,
             DebugLogging);
 
         IsDaemonRunning = res.Success && res.Data is { Ok: true };
@@ -820,7 +1139,10 @@ public sealed class MainViewModel : ViewModelBase
                 }
                 if (_pollTickCount % 3 == 0)
                 {
-                    await RefreshDisplaysSilentAsync();
+                    await Task.WhenAll(
+                        RefreshDisplaysSilentAsync(),
+                        RefreshCamerasSilentAsync(),
+                        RefreshMicsSilentAsync());
                 }
             }
         }
@@ -895,6 +1217,46 @@ public sealed class MainViewModel : ViewModelBase
         var prevSelector = SelectedDisplay?.EffectiveSelector ?? string.Empty;
         ApplyDisplaysList(result.Data.Displays, prevSelector);
         _logger.Info($"自动刷新活动显示器列表: count={result.Data.Displays.Count}");
+    }
+
+    private async Task RefreshCamerasSilentAsync()
+    {
+        var result = await _cli.GetCamerasAsync(DoubletakePath, logSuccess: false);
+        if (!result.Success || result.Data is null)
+        {
+            return;
+        }
+
+        var signature = BuildCamerasSignature(result.Data.Cameras);
+        if (string.Equals(signature, _lastCamerasSignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastCamerasSignature = signature;
+        var prevSelector = SelectedCamera?.EffectiveSelector ?? _savedCameraSelector;
+        ApplyCamerasList(result.Data.Cameras, prevSelector);
+        _logger.Info($"自动刷新摄像头列表: count={result.Data.Cameras.Count}");
+    }
+
+    private async Task RefreshMicsSilentAsync()
+    {
+        var result = await _cli.GetMicsAsync(DoubletakePath, logSuccess: false);
+        if (!result.Success || result.Data is null)
+        {
+            return;
+        }
+
+        var signature = BuildMicsSignature(result.Data.Microphones);
+        if (string.Equals(signature, _lastMicsSignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastMicsSignature = signature;
+        var prevSelector = SelectedMic?.EffectiveSelector ?? _savedMicSelector;
+        ApplyMicsList(result.Data.Microphones, prevSelector);
+        _logger.Info($"自动刷新麦克风列表: count={result.Data.Microphones.Count}");
     }
 
     private void ApplyStatusResponse(DaemonResponse? resp)
@@ -1083,13 +1445,22 @@ public sealed class MainViewModel : ViewModelBase
 
     private void SaveSettings()
     {
+        if (_suppressSave)
+        {
+            return;
+        }
+
         _settingsStore.Save(new GuiSettings
         {
             DoubletakeExePath = DoubletakePath,
+            VideoSourceMode = _videoSourceMode,
             DisplaySelector = SelectedDisplay?.EffectiveSelector ?? string.Empty,
+            CameraSelector = SelectedCamera?.EffectiveSelector ?? _savedCameraSelector,
+            AudioSourceMode = _audioSourceMode,
+            MicSelector = SelectedMic?.EffectiveSelector ?? _savedMicSelector,
             Resolution = Resolution,
             Fps = Fps,
-            NoAudio = NoAudio,
+            NoAudio = IsNoAudioMode,
             DebugLogging = DebugLogging,
             FavoriteDeviceNames = _favoriteNames.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList(),
             DeviceAliases = new Dictionary<string, string>(_deviceAliases, StringComparer.OrdinalIgnoreCase)
@@ -1099,7 +1470,7 @@ public sealed class MainViewModel : ViewModelBase
     private void RefreshCommandStates()
     {
         ToggleDaemonCommand?.RaiseCanExecuteChanged();
-        RefreshDisplaysCommand?.RaiseCanExecuteChanged();
+        RefreshSourcesCommand?.RaiseCanExecuteChanged();
         DiscoverDevicesCommand?.RaiseCanExecuteChanged();
         ConnectCommand?.RaiseCanExecuteChanged();
         SubmitCredentialManualCommand?.RaiseCanExecuteChanged();

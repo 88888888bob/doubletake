@@ -8,7 +8,7 @@
 
 `doubletake` 支持三种运行形态：
 
-1. **一次性查询命令**：快速枚举本机显示器（`-list-displays`）或局域网 AirPlay 设备（`-list-devices`），支持 `-json` 机器可读输出。
+1. **一次性查询命令**：快速枚举本机显示器（`-list-displays`）、摄像头（`-list-cameras`）、麦克风（`-list-mics`）或局域网 AirPlay 设备（`-list-devices`），支持 `-json` 机器可读输出。
 2. **直连投屏模式**：`doubletake [flags]`，直接发现或连接指定 AirPlay 接收端并开始投屏。
 3. **守护进程 + 控制模式**：先运行 `doubletake -daemonize`，再通过 `doubletake ctl <command>`（Unix Domain Socket + JSON）对多个接收端、多块显示器进行动态控制。
 
@@ -22,10 +22,12 @@
 | :--- | :--- | :--- |
 | `-version` | `false` | 输出版本与提交信息后退出 |
 | `-debug` | `false` | 开启详细调试日志（输出至标准错误 `stderr`） |
-| `-list-displays` | `false` | 枚举当前活动显示器并退出（与 `-list-devices` 互斥） |
-| `-list-devices` | `false` | 扫描局域网 AirPlay 接收端并退出（与 `-list-displays` 互斥） |
+| `-list-displays` | `false` | 枚举当前活动显示器并退出（与 `-list-cameras` / `-list-mics` / `-list-devices` 互斥） |
+| `-list-cameras` | `false` | 枚举当前本机可用摄像头（Windows 原生）并退出 |
+| `-list-mics` | `false` | 枚举当前本机可用麦克风（Windows 原生）并退出 |
+| `-list-devices` | `false` | 扫描局域网 AirPlay 接收端并退出 |
 | `-discover-timeout` | `3s` | 配合 `-list-devices` 使用的 mDNS 扫描超时时间（必须为正数） |
-| `-json` | `false` | 配合 `-list-displays` 或 `-list-devices` 输出标准 JSON 数组到 `stdout` |
+| `-json` | `false` | 配合 `-list-displays`、`-list-cameras`、`-list-mics` 或 `-list-devices` 输出标准 JSON 数组到 `stdout` |
 
 ### 1.2 连接与认证
 
@@ -43,7 +45,8 @@
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-display` | 空（主屏） | 指定采集显示器，支持 `primary`、`secondary`、1-based 序号、平台 ID 或名称；不能与 `-video-source` 组合 |
+| `-display` | 空（主屏） | 指定采集显示器，支持 `primary`、`secondary`、1-based 序号、平台 ID 或名称；不能与 `-camera` 或 `-video-source` 组合 |
+| `-camera` | 空 | 指定本机摄像头采集（仅 Windows 原生）：支持 `default`、1-based 序号、ID 或名称；不能与 `-display`、`-no-video`、`-test`、`-video-source` 组合 |
 | `-resolution` / `-s` | `max` | 目标编码画布：`max`（接收端可用的最高模式）或 `WIDTHxHEIGHT[@REFRESH]`（宽高 2–9999，刷新率 1–255） |
 | `-fps` | `30` | 采集帧率；若 `-resolution` 带有 `@REFRESH` 则以其刷新率覆盖 |
 | `-bitrate` | `0` | 视频码率（kbps）；`0` 表示自动与自适应码率控制 |
@@ -60,7 +63,8 @@
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-audio-source` | `monitor` | 桌面音频来源：`monitor`（复制默认输出设备音频）或 `output`（仅 Linux GStreamer 可创建名为 `doubletake` 的独立输出设备） |
+| `-audio-source` | `monitor` | 音频来源：`monitor`（复制默认输出设备音频）、`output`（仅 Linux GStreamer 独立输出设备）或 `mic`（Windows 原生麦克风） |
+| `-mic` | 空 | 指定采集麦克风（Windows 原生，自动隐含 `-audio-source mic`）：`default`、1-based 序号、ID 或名称；不能与 `-no-audio` 组合 |
 | `-no-audio` | `false` | 禁用音频流，仅投送画面（不能与 `-no-video` 组合） |
 | `-target-latency-ms` | `0` | 音画联合播放延迟（毫秒）；`0` 表示按连接场景自动选择（Daemon 镜像 250 ms，直连纯音频 2 s） |
 
@@ -155,7 +159,9 @@ doubletake ctl [-socket path] [-version] [-help|-h] <command> [args]
 | `discover` | `doubletake ctl discover` | 触发或获取当前发现的 AirPlay 设备列表 |
 | `devices` | `doubletake ctl devices` | 返回守护进程已缓存的设备列表（不阻塞重新扫描） |
 | `displays` | `doubletake ctl displays` | 返回宿主机的活动显示器列表（`displays`）与 Daemon 默认显示器（`display`） |
-| `connect` | `doubletake ctl connect [-display selector] [-device-id id] [target] [PIN]` | 向指定 `target`（或首个空闲已发现设备）开始投屏；`-display` 可为单路连接覆盖 Daemon 默认显示器 |
+| `cameras` | `doubletake ctl cameras` | 返回宿主机的活动摄像头列表（`cameras`）与 Daemon 默认摄像头（`camera`） |
+| `mics` | `doubletake ctl mics` | 返回宿主机的活动麦克风列表（`microphones`）、默认音频源（`audio_source`）与默认麦克风（`mic`） |
+| `connect` | `doubletake ctl connect [-display sel \| -camera sel] [-audio-source src] [-mic sel] [-no-audio] [-device-id id] [target] [PIN]` | 向指定 `target`（或首个空闲已发现设备）开始投屏；支持按单路连接切换屏幕/摄像头及系统声音/麦克风/禁用音频 |
 | `play` | `doubletake ctl play SOURCE [target]` | 将本地媒体文件或 HTTP(S) URL 投送到指定设备（需 GStreamer 构建；不支持与 `-display` 组合） |
 | `pin` | `doubletake ctl pin <PIN-or-password>` | 为唯一正在等待认证的设备提交 PIN 码或访问密码（多设备同时等待时改用 `connect <target> <PIN>`） |
 | `disconnect` | `doubletake ctl disconnect [target]` | 断开所有投屏会话，或仅断开指定 `target` IP 的会话 |
@@ -164,8 +170,8 @@ doubletake ctl [-socket path] [-version] [-help|-h] <command> [args]
 | `volume` | `doubletake ctl volume TARGET [DB]` | 查询或设置指定 `TARGET` 接收端的音量（单位 dB） |
 | `shutdown` | `doubletake ctl shutdown`（别名 `stop`） | 断开全部活动会话并优雅停止正在运行的守护进程 |
 
-> 注意：`connect` 的 `-display` 和 `-device-id` 属于子命令选项，需写在位置参数 `[target]` 之前，例如：
-> `doubletake ctl connect -display secondary 192.168.1.77`
+> 注意：`connect` 的 `-display`、`-camera`、`-audio-source`、`-mic`、`-no-audio` 和 `-device-id` 属于子命令选项，需写在位置参数 `[target]` 之前，例如：
+> `doubletake ctl connect -camera default -mic default 192.168.1.77`
 
 ---
 

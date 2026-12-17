@@ -244,6 +244,12 @@ func (h *SharedAudioCapture) AcquireWithPlayoutLead(ctx context.Context, testTon
 	return h.acquireWithOptions(ctx, testTone, codec, route, "", playoutLead)
 }
 
+// AcquireWithDeviceAndPlayoutLead acquires a shared audio stream for route and
+// an optional input device selector, sized using this receiver's negotiated lead.
+func (h *SharedAudioCapture) AcquireWithDeviceAndPlayoutLead(ctx context.Context, testTone bool, codec AudioCodec, route AudioSource, device string, playoutLead time.Duration) (*AudioCapture, error) {
+	return h.acquireWithOptions(ctx, testTone, codec, route, device, playoutLead)
+}
+
 func (h *SharedAudioCapture) acquireWithOptions(ctx context.Context, testTone bool, codec AudioCodec, route AudioSource, device string, playoutLead time.Duration) (*AudioCapture, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

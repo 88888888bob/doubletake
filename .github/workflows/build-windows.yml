@@ -2,6 +2,17 @@ name: Build Windows (EXE + GUI)
 
 on:
   push:
+    branches:
+      - main
+      - dev
+      - 'feat/windows-*'
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - dev
+      - 'feat/windows-*'
   workflow_dispatch:
 
 permissions:

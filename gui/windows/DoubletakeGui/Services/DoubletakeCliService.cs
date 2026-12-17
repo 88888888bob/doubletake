@@ -130,10 +130,6 @@ public sealed class DoubletakeCliService : IDisposable
                 startInfo.ArgumentList.Add("-fps");
                 startInfo.ArgumentList.Add(fps.ToString(CultureInfo.InvariantCulture));
             }
-            if (noAudio)
-            {
-                startInfo.ArgumentList.Add("-no-audio");
-            }
             if (debug)
             {
                 startInfo.ArgumentList.Add("-debug");
@@ -473,19 +469,55 @@ public sealed class DoubletakeCliService : IDisposable
     public Task<CliResult<DaemonResponse>> GetDisplaysAsync(string exePath, bool logSuccess = true, CancellationToken ct = default)
         => RunCtlAsync(exePath, ["ctl", "displays"], logSuccess: logSuccess, ct: ct);
 
+    public Task<CliResult<DaemonResponse>> GetCamerasAsync(string exePath, bool logSuccess = true, CancellationToken ct = default)
+        => RunCtlAsync(exePath, ["ctl", "cameras"], logSuccess: logSuccess, ct: ct);
+
+    public Task<CliResult<DaemonResponse>> GetMicsAsync(string exePath, bool logSuccess = true, CancellationToken ct = default)
+        => RunCtlAsync(exePath, ["ctl", "mics"], logSuccess: logSuccess, ct: ct);
+
     public Task<CliResult<DaemonResponse>> ConnectAsync(
         string exePath,
         string target,
         string? displaySelector,
         string? deviceId,
         string? pin,
+        string? cameraSelector = null,
+        string? audioSource = null,
+        string? micSelector = null,
+        bool? noAudio = null,
         CancellationToken ct = default)
     {
         var args = new List<string> { "ctl", "connect" };
-        if (!string.IsNullOrWhiteSpace(displaySelector))
+        if (!string.IsNullOrWhiteSpace(cameraSelector))
+        {
+            args.Add("-camera");
+            args.Add(cameraSelector);
+        }
+        else if (!string.IsNullOrWhiteSpace(displaySelector))
         {
             args.Add("-display");
             args.Add(displaySelector);
+        }
+        if (noAudio == true)
+        {
+            args.Add("-no-audio");
+        }
+        else
+        {
+            if (noAudio == false)
+            {
+                args.Add("-no-audio=false");
+            }
+            if (!string.IsNullOrWhiteSpace(audioSource))
+            {
+                args.Add("-audio-source");
+                args.Add(audioSource);
+            }
+            if (!string.IsNullOrWhiteSpace(micSelector))
+            {
+                args.Add("-mic");
+                args.Add(micSelector);
+            }
         }
         if (!string.IsNullOrWhiteSpace(deviceId))
         {

@@ -50,6 +50,16 @@ func (p *CapturePreparation) Display() string {
 	return p.cfg.Display
 }
 
+// Camera returns the camera selector configured on this preparation.
+func (p *CapturePreparation) Camera() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cfg.Camera
+}
+
 // Fork authorizes another encoder against the same selected capture source.
 // Each Wayland fork has its own remote FD and a lease on the original portal,
 // so stopping one resolution group cannot close another group's screen source.

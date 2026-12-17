@@ -44,6 +44,16 @@ func (c *Client) Displays() (*daemon.Response, error) {
 	return c.send(daemon.Request{Cmd: "displays"})
 }
 
+// Cameras returns active local cameras reported by the daemon host.
+func (c *Client) Cameras() (*daemon.Response, error) {
+	return c.send(daemon.Request{Cmd: "cameras"})
+}
+
+// Mics returns active local microphones reported by the daemon host.
+func (c *Client) Mics() (*daemon.Response, error) {
+	return c.send(daemon.Request{Cmd: "mics"})
+}
+
 // Connect starts mirroring to the specified target (or first discovered device if empty).
 func (c *Client) Connect(target string, port int, pin string) (*daemon.Response, error) {
 	return c.send(daemon.Request{Cmd: "connect", Target: target, Port: port, Pin: pin})

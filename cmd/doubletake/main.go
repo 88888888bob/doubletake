@@ -197,9 +197,6 @@ func main() {
 		log.Fatal("-no-video and -no-audio cannot be used together")
 	}
 	if *camera != "" {
-		if *daemonize {
-			log.Fatal("-camera is not supported with -daemonize")
-		}
 		if *noVideo || *testMode || *videoSource != "" || *display != "" || *x11WindowID != "" || *x11WindowName != "" {
 			log.Fatal("-camera cannot be combined with -no-video, -test, -video-source, -display, or an X11 window selector")
 		}
@@ -207,9 +204,6 @@ func main() {
 	if *mic != "" {
 		if *noAudio {
 			log.Fatal("-mic cannot be combined with -no-audio")
-		}
-		if *daemonize {
-			log.Fatal("-mic is not supported with -daemonize")
 		}
 		audioSourceExplicit := false
 		flag.Visit(func(f *flag.Flag) {
@@ -221,9 +215,6 @@ func main() {
 			log.Fatalf("-mic requires -audio-source %s (got %q)", airplay.AudioSourceMic, *audioSource)
 		}
 		*audioSource = string(airplay.AudioSourceMic)
-	}
-	if *audioSource == string(airplay.AudioSourceMic) && *daemonize {
-		log.Fatal("-audio-source mic is not supported with -daemonize")
 	}
 	if *videoSource != "" {
 		if !airplay.HasInProcessGStreamer() {
@@ -308,8 +299,10 @@ func main() {
 			NoAudio:      *noAudio,
 			NoVideo:      *noVideo,
 			AudioSource:  airplay.AudioSource(*audioSource),
+			Mic:          *mic,
 			ShowCursor:   !*noCursor,
 			Display:      *display,
+			Camera:       *camera,
 			Code:         credential,
 		})
 		return

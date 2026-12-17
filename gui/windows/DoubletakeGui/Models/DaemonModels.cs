@@ -54,8 +54,23 @@ public sealed class DaemonResponse
     [JsonPropertyName("display")]
     public string? Display { get; set; }
 
+    [JsonPropertyName("camera")]
+    public string? Camera { get; set; }
+
+    [JsonPropertyName("audio_source")]
+    public string? AudioSource { get; set; }
+
+    [JsonPropertyName("mic")]
+    public string? Mic { get; set; }
+
     [JsonPropertyName("displays")]
     public List<CaptureDisplay> Displays { get; set; } = [];
+
+    [JsonPropertyName("cameras")]
+    public List<CaptureCamera> Cameras { get; set; } = [];
+
+    [JsonPropertyName("microphones")]
+    public List<AudioInputDevice> Microphones { get; set; } = [];
 
     [JsonPropertyName("devices")]
     public List<DeviceInfo> Devices { get; set; } = [];
@@ -131,6 +146,85 @@ public sealed class CaptureDisplay
     }
 
     public string EffectiveSelector => !string.IsNullOrEmpty(SelectorValue) ? SelectorValue : Id;
+}
+
+/// <summary>
+/// 对应 internal/airplay/camera.go 中的 CaptureCamera。
+/// </summary>
+public sealed class CaptureCamera
+{
+    [JsonPropertyName("index")]
+    public int Index { get; set; }
+
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string SelectorValue { get; init; } = string.Empty;
+
+    [JsonIgnore]
+    public string? CustomLabel { get; init; }
+
+    [JsonIgnore]
+    public string DisplayLabel
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(CustomLabel))
+            {
+                return CustomLabel;
+            }
+
+            var title = string.IsNullOrWhiteSpace(Name) ? Id : Name;
+            return $"[{Index}] {title}";
+        }
+    }
+
+    public string EffectiveSelector => !string.IsNullOrEmpty(SelectorValue) ? SelectorValue : (!string.IsNullOrEmpty(Id) ? Id : Name);
+}
+
+/// <summary>
+/// 对应 internal/airplay/microphone.go 中的 AudioInputDevice。
+/// </summary>
+public sealed class AudioInputDevice
+{
+    [JsonPropertyName("index")]
+    public int Index { get; set; }
+
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("default")]
+    public bool Default { get; set; }
+
+    [JsonIgnore]
+    public string SelectorValue { get; init; } = string.Empty;
+
+    [JsonIgnore]
+    public string? CustomLabel { get; init; }
+
+    [JsonIgnore]
+    public string DisplayLabel
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(CustomLabel))
+            {
+                return CustomLabel;
+            }
+
+            var title = string.IsNullOrWhiteSpace(Name) ? Id : Name;
+            return Default ? $"[{Index}] {title} [默认]" : $"[{Index}] {title}";
+        }
+    }
+
+    public string EffectiveSelector => !string.IsNullOrEmpty(SelectorValue) ? SelectorValue : (!string.IsNullOrEmpty(Id) ? Id : Name);
 }
 
 /// <summary>
@@ -236,6 +330,18 @@ public sealed class StreamInfo
     [JsonPropertyName("display")]
     public string? Display { get; set; }
 
+    [JsonPropertyName("camera")]
+    public string? Camera { get; set; }
+
+    [JsonPropertyName("audio_source")]
+    public string? AudioSource { get; set; }
+
+    [JsonPropertyName("mic")]
+    public string? Mic { get; set; }
+
+    [JsonPropertyName("no_audio")]
+    public bool NoAudio { get; set; }
+
     [JsonPropertyName("audio_only")]
     public bool AudioOnly { get; set; }
 
@@ -324,9 +430,43 @@ public sealed class StreamInfo
     public string DisplaySummary => string.IsNullOrWhiteSpace(Display) ? "默认屏幕" : Display;
 
     [JsonIgnore]
-    public string AudioSummary => !HasAudio
-        ? "无音频"
-        : AudioMuted ? "已静音" : $"延迟 A:{AudioLeadMs}ms / V:{VideoLeadMs}ms";
+    public string SourceSummary
+    {
+        get
+        {
+            if (AudioOnly)
+            {
+                return "纯音频会话";
+            }
+            if (!string.IsNullOrWhiteSpace(MediaSource))
+            {
+                return $"媒体: {MediaSource}";
+            }
+            if (!string.IsNullOrWhiteSpace(Camera))
+            {
+                return $"摄像头: {Camera}";
+            }
+            return $"屏幕: {DisplaySummary}";
+        }
+    }
+
+    [JsonIgnore]
+    public string AudioSummary
+    {
+        get
+        {
+            if (NoAudio || !HasAudio)
+            {
+                return "无音频";
+            }
+            var sourceLabel = string.Equals(AudioSource, "mic", StringComparison.OrdinalIgnoreCase)
+                ? (string.IsNullOrWhiteSpace(Mic) ? "麦克风(默认)" : $"麦克风: {Mic}")
+                : "系统声音";
+            return AudioMuted
+                ? $"{sourceLabel} • 已静音"
+                : $"{sourceLabel} • 延迟 A:{AudioLeadMs}ms / V:{VideoLeadMs}ms";
+        }
+    }
 }
 
 /// <summary>

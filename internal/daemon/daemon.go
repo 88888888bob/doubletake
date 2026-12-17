@@ -52,6 +52,10 @@ type Request struct {
 	DeviceID    string   `json:"device_id,omitempty"`
 	MediaSource string   `json:"media_source,omitempty"`
 	Display     string   `json:"display,omitempty"`
+	Camera      string   `json:"camera,omitempty"`
+	AudioSource string   `json:"audio_source,omitempty"`
+	Mic         string   `json:"mic,omitempty"`
+	NoAudio     *bool    `json:"no_audio,omitempty"`
 	VolumeDB    *float64 `json:"volume_db,omitempty"`
 }
 
@@ -83,6 +87,10 @@ type StreamInfo struct {
 	Source                 *airplay.SourceInfo `json:"source,omitempty"`
 	MediaSource            string              `json:"media_source,omitempty"`
 	Display                string              `json:"display,omitempty"`
+	Camera                 string              `json:"camera,omitempty"`
+	AudioSource            airplay.AudioSource `json:"audio_source,omitempty"`
+	Mic                    string              `json:"mic,omitempty"`
+	NoAudio                bool                `json:"no_audio,omitempty"`
 }
 
 // Response is returned to the caller for every request.
@@ -102,11 +110,16 @@ type Response struct {
 	NeedsPIN        bool           `json:"needs_pin,omitempty"`
 	NeedsCredential bool           `json:"needs_credential,omitempty"`
 	CredentialKind  CredentialKind `json:"credential_kind,omitempty"`
-	Error           string                `json:"error,omitempty"`
-	Display         string                `json:"display,omitempty"`
-	Displays        []airplay.CaptureDisplay `json:"displays,omitempty"`
-	Devices         []DeviceInfo          `json:"devices,omitempty"`
-	Streams         []StreamInfo          `json:"streams,omitempty"`
+	Error           string                     `json:"error,omitempty"`
+	Display         string                     `json:"display,omitempty"`
+	Camera          string                     `json:"camera,omitempty"`
+	AudioSource     airplay.AudioSource        `json:"audio_source,omitempty"`
+	Mic             string                     `json:"mic,omitempty"`
+	Displays        []airplay.CaptureDisplay   `json:"displays,omitempty"`
+	Cameras         []airplay.CaptureCamera    `json:"cameras,omitempty"`
+	Microphones     []airplay.AudioInputDevice `json:"microphones,omitempty"`
+	Devices         []DeviceInfo               `json:"devices,omitempty"`
+	Streams         []StreamInfo               `json:"streams,omitempty"`
 }
 
 // DeviceInfo is a simplified view of a discovered AirPlay device.
@@ -137,12 +150,18 @@ type Config struct {
 	NoAudio      bool
 	NoVideo      bool
 	AudioSource  airplay.AudioSource
+	Mic          string
 	ShowCursor   bool
 	Display      string
+	Camera       string
 	Code         string // default pairing/Digest credential; request Pin overrides it
 }
 
 func (d *Daemon) mirrorStreamConfig(mediaSource string) airplay.StreamConfig {
+	return d.mirrorStreamConfigForStream(mediaSource, d.cfg.NoAudio, d.cfg.AudioSource, d.cfg.Mic)
+}
+
+func (d *Daemon) mirrorStreamConfigForStream(mediaSource string, noAudio bool, audioSource airplay.AudioSource, mic string) airplay.StreamConfig {
 	lead := d.playoutLatency
 	if mediaSource == "" {
 		d.mu.Lock()
@@ -157,9 +176,9 @@ func (d *Daemon) mirrorStreamConfig(mediaSource string) airplay.StreamConfig {
 		TargetHeight:        d.cfg.TargetHeight,
 		Bitrate:             d.cfg.Bitrate,
 		VideoCodec:          d.cfg.VideoCodec,
-		NoAudio:             d.cfg.NoAudio,
+		NoAudio:             noAudio,
 		PlayoutLatency:      lead,
-		PreferredAudioCodec: d.audioCapture.PreferredCodec(),
+		PreferredAudioCodec: d.getAudioCapture(audioSource, mic).PreferredCodec(),
 		PortMin:             d.cfg.PortMin,
 		PortMax:             d.cfg.PortMax,
 	}
@@ -284,6 +303,10 @@ type activeStream struct {
 	audioOnly      *airplay.AudioOnlySession
 	mediaSource    string
 	display        string
+	camera         string
+	audioSource    airplay.AudioSource
+	mic            string
+	noAudio        bool
 	mediaCapture   *airplay.ScreenCapture
 	client         *airplay.AirPlayClient
 	sink           *airplay.BroadcastSink // fan-out video sink (nil when no broadcast)
@@ -301,6 +324,12 @@ type videoCaptureKey struct {
 	maxHeight int
 	codec     airplay.VideoCodec
 	display   string
+	camera    string
+}
+
+type audioCaptureKey struct {
+	route  airplay.AudioSource
+	device string
 }
 
 // videoCaptureGroup owns one capture/encoder and its byte-stream fan-out. A
@@ -400,6 +429,7 @@ type Daemon struct {
 	// Multi-stream state
 	videoSource     *airplay.CapturePreparation
 	audioCapture    airplay.SharedAudioCapture
+	audioCaptures   map[audioCaptureKey]*airplay.SharedAudioCapture
 	playoutLatency  time.Duration
 	streams         map[string]*activeStream               // keyed by target IP
 	captureGroups   map[videoCaptureKey]*videoCaptureGroup // one encoder/fan-out per advertised canvas
@@ -419,6 +449,20 @@ type Daemon struct {
 func New(cfg Config) (*Daemon, error) {
 	if cfg.NoVideo && cfg.NoAudio {
 		return nil, errors.New("audio and video cannot both be disabled")
+	}
+	if cfg.Camera != "" {
+		if cfg.NoVideo || cfg.TestMode || cfg.Display != "" {
+			return nil, errors.New("camera cannot be combined with no-video, test mode, or display")
+		}
+	}
+	if cfg.Mic != "" {
+		if cfg.NoAudio {
+			return nil, errors.New("mic cannot be combined with no-audio")
+		}
+		if cfg.AudioSource != "" && cfg.AudioSource != airplay.AudioSourceMic {
+			return nil, fmt.Errorf("mic requires audio-source %s (got %q)", airplay.AudioSourceMic, cfg.AudioSource)
+		}
+		cfg.AudioSource = airplay.AudioSourceMic
 	}
 	if err := airplay.ValidateAudioSource(string(cfg.AudioSource)); err != nil {
 		return nil, fmt.Errorf("audio source: %w", err)
@@ -565,9 +609,74 @@ func (d *Daemon) Shutdown() {
 		// detached cleanup may still be unwinding. Do not let them run into the next
 		// test or process lifecycle.
 		d.audioCapture.Close()
+		d.mu.Lock()
+		extraAudio := make([]*airplay.SharedAudioCapture, 0, len(d.audioCaptures))
+		for _, ac := range d.audioCaptures {
+			if ac != nil {
+				extraAudio = append(extraAudio, ac)
+			}
+		}
+		d.mu.Unlock()
+		for _, ac := range extraAudio {
+			ac.Close()
+		}
 		d.streamWorkers.Wait()
 		os.Remove(d.cfg.SocketPath)
 	})
+}
+
+func (d *Daemon) defaultAudioCaptureKey() audioCaptureKey {
+	route := d.cfg.AudioSource
+	if route == "" {
+		route = airplay.DefaultAudioSource
+	}
+	device := ""
+	if route == airplay.AudioSourceMic {
+		device = strings.TrimSpace(d.cfg.Mic)
+	}
+	return audioCaptureKey{route: route, device: device}
+}
+
+func (d *Daemon) getAudioCapture(route airplay.AudioSource, device string) *airplay.SharedAudioCapture {
+	if route == "" {
+		route = d.cfg.AudioSource
+	}
+	if route == "" {
+		route = airplay.DefaultAudioSource
+	}
+	normDevice := ""
+	if route == airplay.AudioSourceMic {
+		normDevice = strings.TrimSpace(device)
+	}
+	key := audioCaptureKey{route: route, device: normDevice}
+	if key == d.defaultAudioCaptureKey() {
+		return &d.audioCapture
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.audioCaptures == nil {
+		d.audioCaptures = make(map[audioCaptureKey]*airplay.SharedAudioCapture)
+	}
+	if ac, ok := d.audioCaptures[key]; ok {
+		return ac
+	}
+	ac := &airplay.SharedAudioCapture{}
+	d.audioCaptures[key] = ac
+	return ac
+}
+
+func (d *Daemon) sharedAudioStatsLocked() airplay.SharedAudioStats {
+	stats := d.audioCapture.Stats()
+	for _, ac := range d.audioCaptures {
+		if ac == nil {
+			continue
+		}
+		s := ac.Stats()
+		stats.Sources += s.Sources
+		stats.Encoders += s.Encoders
+		stats.Receivers += s.Receivers
+	}
+	return stats
 }
 
 // backgroundDiscover continuously browses mDNS for AirPlay devices.
@@ -673,6 +782,10 @@ func (d *Daemon) handleRequest(req Request) Response {
 		return d.handleDevices()
 	case "displays":
 		return d.handleDisplays()
+	case "cameras":
+		return d.handleCameras()
+	case "mics":
+		return d.handleMics()
 	case "connect", "play":
 		return d.handleConnect(req)
 	case "disconnect":
@@ -741,7 +854,7 @@ func (d *Daemon) statusResponseLocked(ok bool, errMsg string) Response {
 			format = s.mediaCapture.Format()
 			videoEncoders++
 		}
-		hasAudio := s.audioOnly != nil || s.mediaCapture.HasMediaAudio() || s.mediaSource == "" && s.session != nil && !d.cfg.NoAudio && s.session.HasAudio()
+		hasAudio := s.audioOnly != nil || s.mediaCapture.HasMediaAudio() || s.mediaSource == "" && s.session != nil && !s.noAudio && s.session.HasAudio()
 		var protocol, timing string
 		var videoLead, audioLead time.Duration
 		if s.audioOnly != nil {
@@ -779,6 +892,10 @@ func (d *Daemon) statusResponseLocked(ok bool, errMsg string) Response {
 			Source:                 source,
 			MediaSource:            s.mediaSource,
 			Display:                s.display,
+			Camera:                 s.camera,
+			AudioSource:            s.audioSource,
+			Mic:                    s.mic,
+			NoAudio:                s.noAudio,
 		})
 	}
 	// Sort for deterministic output
@@ -815,7 +932,7 @@ func (d *Daemon) statusResponseLocked(ok bool, errMsg string) Response {
 	}
 
 	return Response{
-		SharedAudio:      d.audioCapture.Stats(),
+		SharedAudio:      d.sharedAudioStatsLocked(),
 		VideoEncoders:    videoEncoders,
 		PlayoutLatencyMS: d.playoutLatency.Milliseconds(),
 		OK:               ok,
@@ -829,6 +946,9 @@ func (d *Daemon) statusResponseLocked(ok bool, errMsg string) Response {
 		CredentialKind:   credentialKind,
 		Error:            errMsg,
 		Display:          d.cfg.Display,
+		Camera:           d.cfg.Camera,
+		AudioSource:      d.cfg.AudioSource,
+		Mic:              d.cfg.Mic,
 		Streams:          streams,
 	}
 }
@@ -895,10 +1015,65 @@ func (d *Daemon) handleDisplays() Response {
 	return Response{OK: true, State: state, Display: defaultDisplay, Displays: displays}
 }
 
+func isBenignDeviceEnumError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no active ") || strings.Contains(msg, "only on native windows builds")
+}
+
+func (d *Daemon) handleCameras() Response {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cameras, err := airplay.ListCameras(ctx)
+	d.mu.Lock()
+	state := d.overallStateLocked()
+	defaultCamera := d.cfg.Camera
+	d.mu.Unlock()
+	if err != nil {
+		if isBenignDeviceEnumError(err) {
+			log.Printf("[daemon] list cameras: %v", err)
+			return Response{OK: true, State: state, Camera: defaultCamera, Cameras: []airplay.CaptureCamera{}}
+		}
+		log.Printf("[daemon] list cameras failed: %v", err)
+		return Response{OK: false, State: state, Camera: defaultCamera, Error: err.Error()}
+	}
+	return Response{OK: true, State: state, Camera: defaultCamera, Cameras: cameras}
+}
+
+func (d *Daemon) handleMics() Response {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mics, err := airplay.ListMicrophones(ctx)
+	d.mu.Lock()
+	state := d.overallStateLocked()
+	defaultAudioSource := d.cfg.AudioSource
+	defaultMic := d.cfg.Mic
+	d.mu.Unlock()
+	if err != nil {
+		if isBenignDeviceEnumError(err) {
+			log.Printf("[daemon] list microphones: %v", err)
+			return Response{OK: true, State: state, AudioSource: defaultAudioSource, Mic: defaultMic, Microphones: []airplay.AudioInputDevice{}}
+		}
+		log.Printf("[daemon] list microphones failed: %v", err)
+		return Response{OK: false, State: state, AudioSource: defaultAudioSource, Mic: defaultMic, Error: err.Error()}
+	}
+	return Response{OK: true, State: state, AudioSource: defaultAudioSource, Mic: defaultMic, Microphones: mics}
+}
+
 func (d *Daemon) handleConnect(req Request) Response {
+	displayReq := strings.TrimSpace(req.Display)
+	cameraReq := strings.TrimSpace(req.Camera)
+	audioSourceReq := strings.TrimSpace(req.AudioSource)
+	micReq := strings.TrimSpace(req.Mic)
+
 	if req.Cmd == "play" {
-		if req.Display != "" {
+		if displayReq != "" {
 			return Response{OK: false, Error: "display selection cannot be combined with media playback"}
+		}
+		if cameraReq != "" || micReq != "" || audioSourceReq != "" {
+			return Response{OK: false, Error: "camera and audio-source options cannot be combined with media playback"}
 		}
 		if d.cfg.NoVideo || d.cfg.TestMode {
 			return Response{OK: false, Error: "play requires a video-enabled daemon outside test mode"}
@@ -914,9 +1089,61 @@ func (d *Daemon) handleConnect(req Request) Response {
 	} else {
 		req.MediaSource = ""
 	}
-	displaySelector := strings.TrimSpace(req.Display)
-	if req.Cmd != "play" && displaySelector == "" {
+
+	if displayReq != "" && cameraReq != "" {
+		return Response{OK: false, Error: "display and camera cannot be used together"}
+	}
+
+	displaySelector := displayReq
+	cameraSelector := cameraReq
+	if req.Cmd != "play" && displaySelector == "" && cameraSelector == "" {
 		displaySelector = d.cfg.Display
+		cameraSelector = d.cfg.Camera
+	}
+	if cameraSelector != "" && (d.cfg.NoVideo || d.cfg.TestMode) {
+		return Response{OK: false, Error: "camera cannot be combined with no-video or test mode"}
+	}
+
+	noAudio := d.cfg.NoAudio
+	if req.NoAudio != nil {
+		noAudio = *req.NoAudio
+	}
+	if d.cfg.NoVideo && noAudio {
+		return Response{OK: false, Error: "audio and video cannot both be disabled"}
+	}
+
+	audioSource := d.cfg.AudioSource
+	if audioSource == "" {
+		audioSource = airplay.DefaultAudioSource
+	}
+	micSelector := ""
+	if req.Cmd != "play" {
+		if micReq != "" {
+			if noAudio {
+				return Response{OK: false, Error: "mic cannot be combined with no-audio"}
+			}
+			if audioSourceReq != "" && audioSourceReq != string(airplay.AudioSourceMic) {
+				return Response{OK: false, Error: fmt.Sprintf("mic requires audio-source %s (got %q)", airplay.AudioSourceMic, audioSourceReq)}
+			}
+			audioSource = airplay.AudioSourceMic
+			micSelector = micReq
+		} else if audioSourceReq != "" {
+			if err := airplay.ValidateAudioSource(audioSourceReq); err != nil {
+				return Response{OK: false, Error: err.Error()}
+			}
+			audioSource = airplay.AudioSource(audioSourceReq)
+			if audioSource == airplay.AudioSourceMic && d.cfg.AudioSource == airplay.AudioSourceMic {
+				micSelector = d.cfg.Mic
+			}
+		} else if !noAudio && audioSource == airplay.AudioSourceMic {
+			micSelector = d.cfg.Mic
+		}
+	}
+	if noAudio {
+		audioSource = ""
+		micSelector = ""
+	} else if err := airplay.ValidateAudioSource(string(audioSource)); err != nil {
+		return Response{OK: false, Error: err.Error()}
 	}
 	d.mu.Lock()
 	if d.shuttingDown {
@@ -1016,6 +1243,11 @@ func (d *Daemon) handleConnect(req Request) Response {
 		d.mu.Unlock()
 		return resp
 	}
+	if cameraSelector != "" && audioDevice != nil {
+		resp := d.statusResponseLocked(false, "camera cannot be used with an audio-only receiver")
+		d.mu.Unlock()
+		return resp
+	}
 
 	// Create the context before publishing the entry so a concurrent disconnect
 	// can always cancel the connection goroutine.
@@ -1024,10 +1256,16 @@ func (d *Daemon) handleConnect(req Request) Response {
 		deviceIP:     target,
 		mediaSource:  req.MediaSource,
 		display:      displaySelector,
+		camera:       cameraSelector,
+		audioSource:  audioSource,
+		mic:          micSelector,
+		noAudio:      noAudio,
 		state:        StateConnecting,
 		cancelFn:     cancel,
 		credentialCh: make(chan string, 1),
 	}
+	log.Printf("[daemon] connect target=%s display=%q camera=%q audio_source=%q mic=%q no_audio=%v",
+		target, displaySelector, cameraSelector, audioSource, micSelector, noAudio)
 	d.clearLastErrorForTargetLocked(target)
 	d.streams[target] = entry
 	// Add while holding d.mu, before Shutdown can mark the daemon closed and
@@ -1128,6 +1366,10 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 	streamAudio := func(device airplay.AirPlayDevice) {
 		if entry.mediaSource != "" {
 			removeStream("the selected receiver supports audio only")
+			return
+		}
+		if entry.camera != "" {
+			removeStream("camera cannot be used with an audio-only receiver")
 			return
 		}
 		err := d.streamAudioOnly(ctx, entry, device, credential, expectedDeviceID)
@@ -1477,7 +1719,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 	// fallback used by receivers whose public /info omits displays.
 	var capturePreparation *airplay.CapturePreparation
 	if entry.mediaSource == "" {
-		capturePreparation, err = d.prepareVideoCapture(ctx, screenCastRestoreToken, deviceID, entry.display)
+		capturePreparation, err = d.prepareVideoCapture(ctx, screenCastRestoreToken, deviceID, entry.display, entry.camera)
 	} else {
 		capturePreparation, err = airplay.PrepareCapture(ctx, airplay.CaptureConfig{
 			FPS: d.cfg.FPS, Bitrate: d.cfg.Bitrate, HWAccel: d.cfg.HWAccel,
@@ -1489,13 +1731,13 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 		return
 	}
 	defer func() { capturePreparation.Close() }()
-	streamCfg := d.mirrorStreamConfig(entry.mediaSource)
+	streamCfg := d.mirrorStreamConfigForStream(entry.mediaSource, entry.noAudio, entry.audioSource, entry.mic)
 	streamCfg.AutomaticHEVCAvailable = capturePreparation.AutomaticHEVCAvailable()
 	streamCfg.MeasuredVideoLatency = capturePreparation.MeasuredVideoLatency()
 	var broadcast *airplay.BroadcastCapture
 	selectedCaptureKey := videoCaptureKey{maxWidth: -1, maxHeight: -1}
 	prepareVideo := func(width, height int, codec airplay.VideoCodec) (airplay.VideoPreparationResult, error) {
-		key := normalizedVideoCaptureKeyForDisplay(width, height, entry.display, codec)
+		key := normalizedVideoCaptureKeyForSource(width, height, entry.display, entry.camera, codec)
 		if entry.mediaSource != "" {
 			selectedCaptureKey = key
 			return airplay.VideoPreparationResult{}, nil
@@ -1525,7 +1767,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 				if saved := d.credStore.Lookup(deviceID); saved != nil && saved.RestoreToken != "" {
 					restoreToken = saved.RestoreToken
 				}
-				replacement, fallbackErr := d.prepareVideoCapture(ctx, restoreToken, deviceID, entry.display, airplay.VideoCodecH264)
+				replacement, fallbackErr := d.prepareVideoCapture(ctx, restoreToken, deviceID, entry.display, entry.camera, airplay.VideoCodecH264)
 				if fallbackErr != nil {
 					return airplay.VideoPreparationResult{}, fmt.Errorf("%v; prepare H.264 fallback: %w", startErr, fallbackErr)
 				}
@@ -1616,9 +1858,9 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 	// so the stream worker does not outlive daemon shutdown.
 	var audioCapture *airplay.AudioCapture
 	var audioDone chan error
-	if !d.cfg.NoAudio && session.HasAudio() {
+	if !entry.noAudio && session.HasAudio() {
 		var audioErr error
-		audioCapture, audioErr = d.audioCapture.AcquireWithPlayoutLead(ctx, d.cfg.TestMode, session.AudioCodec(), d.cfg.AudioSource, audioLead)
+		audioCapture, audioErr = d.getAudioCapture(entry.audioSource, entry.mic).AcquireWithDeviceAndPlayoutLead(ctx, d.cfg.TestMode, session.AudioCodec(), entry.audioSource, entry.mic, audioLead)
 		if audioErr != nil {
 			log.Printf("[daemon] audio capture failed: %v (continuing without audio)", audioErr)
 		} else {
@@ -1631,7 +1873,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 				}
 				audioDone <- aerr
 			}()
-			log.Printf("[daemon] audio capture started for %s", target)
+			log.Printf("[daemon] audio capture started for %s (source=%s, mic=%q)", target, entry.audioSource, entry.mic)
 		}
 	}
 
@@ -1681,7 +1923,7 @@ func (d *Daemon) playMediaSource(ctx context.Context, entry *activeStream, sessi
 }
 
 func (d *Daemon) streamAudioOnly(ctx context.Context, entry *activeStream, device airplay.AirPlayDevice, credential, expectedID string) error {
-	if d.cfg.NoAudio {
+	if entry.noAudio {
 		return errors.New("the receiver is audio-only and audio is disabled")
 	}
 	config := airplay.AudioOnlyConfig{Password: credential, PortMin: d.cfg.PortMin, PortMax: d.cfg.PortMax}
@@ -1715,7 +1957,7 @@ func (d *Daemon) streamAudioOnly(ctx context.Context, entry *activeStream, devic
 		return err
 	}
 	defer session.Close()
-	capture, err := d.audioCapture.AcquireWithPlayoutLead(ctx, d.cfg.TestMode, airplay.AudioCodecALAC, d.cfg.AudioSource, session.PlayoutLatency())
+	capture, err := d.getAudioCapture(entry.audioSource, entry.mic).AcquireWithDeviceAndPlayoutLead(ctx, d.cfg.TestMode, airplay.AudioCodecALAC, entry.audioSource, entry.mic, session.PlayoutLatency())
 	if err != nil {
 		return fmt.Errorf("audio-only capture: %w", err)
 	}
@@ -1773,20 +2015,32 @@ func normalizeDisplaySelector(display string) string {
 	return strings.ToLower(sel)
 }
 
+func normalizeCameraSelector(camera string) string {
+	return strings.ToLower(strings.TrimSpace(camera))
+}
+
 func normalizedVideoCaptureKey(maxW, maxH int, codecs ...airplay.VideoCodec) videoCaptureKey {
 	return normalizedVideoCaptureKeyForDisplay(maxW, maxH, "", codecs...)
 }
 
 func normalizedVideoCaptureKeyForDisplay(maxW, maxH int, display string, codecs ...airplay.VideoCodec) videoCaptureKey {
+	return normalizedVideoCaptureKeyForSource(maxW, maxH, display, "", codecs...)
+}
+
+func normalizedVideoCaptureKeyForSource(maxW, maxH int, display, camera string, codecs ...airplay.VideoCodec) videoCaptureKey {
 	codec := airplay.VideoCodecH264
 	if len(codecs) > 0 && codecs[0] != "" {
 		codec = codecs[0]
 	}
 	normDisplay := normalizeDisplaySelector(display)
-	if maxW <= 0 || maxH <= 0 {
-		return videoCaptureKey{codec: codec, display: normDisplay}
+	normCamera := normalizeCameraSelector(camera)
+	if normCamera != "" {
+		normDisplay = ""
 	}
-	return videoCaptureKey{maxWidth: maxW &^ 1, maxHeight: maxH &^ 1, codec: codec, display: normDisplay}
+	if maxW <= 0 || maxH <= 0 {
+		return videoCaptureKey{codec: codec, display: normDisplay, camera: normCamera}
+	}
+	return videoCaptureKey{maxWidth: maxW &^ 1, maxHeight: maxH &^ 1, codec: codec, display: normDisplay, camera: normCamera}
 }
 
 // prepareVideoCapture completes interactive capture authorization before the
@@ -1794,7 +2048,7 @@ func normalizedVideoCaptureKeyForDisplay(maxW, maxH int, display string, codecs 
 // reveals the session-time display canvas. Portal serialization is deliberately
 // separate from captureStartMu: a different user prompt must not block an
 // already-negotiated receiver from starting its encoder before its deadline.
-func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID, display string, codecs ...airplay.VideoCodec) (*airplay.CapturePreparation, error) {
+func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID, display, camera string, codecs ...airplay.VideoCodec) (*airplay.CapturePreparation, error) {
 	d.capturePortalMu.Lock()
 	defer d.capturePortalMu.Unlock()
 
@@ -1808,6 +2062,7 @@ func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID
 		HWAccel:      d.cfg.HWAccel,
 		VideoCodec:   codec,
 		Display:      display,
+		Camera:       camera,
 		ShowCursor:   d.cfg.ShowCursor,
 		RestoreToken: restoreToken,
 	}
@@ -1819,7 +2074,9 @@ func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID
 	d.mu.Lock()
 	source := d.videoSource
 	d.mu.Unlock()
-	if source != nil && normalizeDisplaySelector(source.Display()) == normalizeDisplaySelector(display) {
+	if source != nil &&
+		normalizeDisplaySelector(source.Display()) == normalizeDisplaySelector(display) &&
+		normalizeCameraSelector(source.Camera()) == normalizeCameraSelector(camera) {
 		if fork, err := source.Fork(ctx, codec); err == nil {
 			return fork, nil
 		}
@@ -1871,7 +2128,7 @@ func (d *Daemon) getOrStartPreparedCaptureGroup(ctx context.Context, entry *acti
 	d.captureStartMu.Lock()
 	defer d.captureStartMu.Unlock()
 
-	key := normalizedVideoCaptureKeyForDisplay(width, height, entry.display, codec)
+	key := normalizedVideoCaptureKeyForSource(width, height, entry.display, entry.camera, codec)
 	d.mu.Lock()
 	if d.streams[entry.deviceIP] != entry {
 		d.mu.Unlock()
@@ -1983,10 +2240,12 @@ func (d *Daemon) getOrStartCaptureGroup(entry *activeStream, restoreToken, devic
 		codec = airplay.VideoCodecH264
 	}
 	display := entry.display
-	if display == "" {
+	camera := entry.camera
+	if display == "" && camera == "" {
 		display = d.cfg.Display
+		camera = d.cfg.Camera
 	}
-	key := normalizedVideoCaptureKeyForDisplay(maxW, maxH, display, codec)
+	key := normalizedVideoCaptureKeyForSource(maxW, maxH, display, camera, codec)
 	d.mu.Lock()
 	if d.streams[entry.deviceIP] != entry {
 		d.mu.Unlock()
@@ -2022,6 +2281,7 @@ func (d *Daemon) getOrStartCaptureGroup(entry *activeStream, restoreToken, devic
 		MaxWidth:     key.maxWidth,
 		MaxHeight:    key.maxHeight,
 		Display:      display,
+		Camera:       camera,
 		ShowCursor:   d.cfg.ShowCursor,
 		RestoreToken: restoreToken,
 	}
@@ -2243,7 +2503,7 @@ func (d *Daemon) handleVolume(req Request) Response {
 	if entry != nil && entry.state == StateStreaming {
 		if entry.audioOnly != nil {
 			receiver = entry.audioOnly
-		} else if entry.session != nil && !d.cfg.NoAudio && (entry.mediaSource == "" || entry.mediaCapture.HasMediaAudio()) && entry.session.HasAudio() {
+		} else if entry.session != nil && !entry.noAudio && (entry.mediaSource == "" || entry.mediaCapture.HasMediaAudio()) && entry.session.HasAudio() {
 			receiver = entry.session
 		}
 	}
@@ -2302,7 +2562,7 @@ func (d *Daemon) handleSetMute(req Request, muted bool) Response {
 	for _, t := range targets {
 		if t.audioOnly != nil {
 			sessions = append(sessions, t.audioOnly)
-		} else if t.session != nil && (d.cfg.NoAudio || t.session.HasAudio()) {
+		} else if t.session != nil && (t.noAudio || t.session.HasAudio()) {
 			sessions = append(sessions, t.session)
 		}
 	}
