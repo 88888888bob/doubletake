@@ -3,7 +3,7 @@
 package airplay
 
 /*
-#cgo LDFLAGS: -lmfplat -lmf -lmfreadwrite -lmfuuid -lole32 -luser32 -lgdi32
+#cgo LDFLAGS: -lmfplat -lmf -lmfreadwrite -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32
 #include <stdint.h>
 #include <stdlib.h>
 typedef struct DTWinVideo DTWinVideo;

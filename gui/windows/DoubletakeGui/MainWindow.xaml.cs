@@ -30,7 +30,12 @@ public partial class MainWindow : Window
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             await _viewModel.InitializeAsync();
         };
-        Closed += (_, _) => SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        StateChanged += (_, _) => _viewModel.SetWindowMinimized(WindowState == WindowState.Minimized);
+        Closed += (_, _) =>
+        {
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            _viewModel.SetWindowMinimized(true);
+        };
     }
 
     public void BringToFront()

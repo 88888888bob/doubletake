@@ -1,0 +1,669 @@
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+namespace DoubletakeGui.Services;
+
+public sealed class CameraFrameEventArgs : EventArgs
+{
+    public required byte[] Bgr24Data { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public int Stride { get; init; }
+}
+
+/// <summary>
+/// 基于 Windows 原生 DirectShow COM 的摄像头本地预览服务（零第三方依赖，同时支持物理摄像头与 OBS 虚拟摄像头）。
+/// </summary>
+public sealed class CameraPreviewService : IDisposable
+{
+    private static readonly Guid ClsidSystemDeviceEnum = new("62BE5D10-60EB-11D0-BD3B-00A0C911CE86");
+    private static readonly Guid ClsidVideoInputDeviceCategory = new("860BB310-5D01-11D0-BD3B-00A0C911CE86");
+    private static readonly Guid ClsidFilterGraph = new("E436EBB3-524F-11CE-9F53-0020AF0BA770");
+    private static readonly Guid ClsidCaptureGraphBuilder2 = new("BF87B6E1-8C27-11D0-B3F0-00AA003761C5");
+    private static readonly Guid ClsidSampleGrabber = new("C1F400A0-3F08-11D3-9F0B-006008039E37");
+    private static readonly Guid ClsidNullRenderer = new("C1F400A4-3F08-11D3-9F0B-006008039E37");
+    private static readonly Guid IidIBaseFilter = new("56A86895-0AD4-11CE-B03A-0020AF0BA770");
+    private static readonly Guid MediaTypeVideo = new("73646976-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MediaSubTypeRgb24 = new("E436EB7D-524F-11CE-9F53-0020AF0BA770");
+    private static readonly Guid FormatVideoInfo = new("05589F80-C356-11CE-BF01-00AA0055595A");
+    private static readonly Guid FormatVideoInfo2 = new("F72A76A0-EB0A-11D0-ACE4-0000C0CC16BA");
+    private static readonly Guid PinCategoryCapture = new("FB6C4281-0353-11D1-905F-0000C0CC16BA");
+
+    private const int VfwEWrongState = unchecked((int)0x80040227);
+    private const int PreviewFrameIntervalMs = 50; // ~20 fps 预览足够流畅且低 CPU 占用
+
+    private readonly AppLogger _logger;
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+
+    private CancellationTokenSource? _cts;
+    private Thread? _workerThread;
+    private string? _activeCameraId;
+    private bool _disposed;
+
+    public event EventHandler<CameraFrameEventArgs>? FrameArrived;
+    public event EventHandler<string>? PreviewFailed;
+
+    public CameraPreviewService(AppLogger logger)
+    {
+        _logger = logger;
+    }
+
+    public string? ActiveCameraId => _activeCameraId;
+    public bool IsRunning => _workerThread is { IsAlive: true };
+
+    public async Task StartAsync(string cameraId, string cameraName)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _lifecycleLock.WaitAsync();
+        try
+        {
+            await StopInternalAsync();
+
+            var cts = new CancellationTokenSource();
+            var startedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _cts = cts;
+            _activeCameraId = cameraId;
+
+            var thread = new Thread(() => RunCaptureLoop(cameraId, cameraName, startedTcs, cts.Token))
+            {
+                IsBackground = true,
+                Name = "DoubletakeCameraPreview"
+            };
+            thread.SetApartmentState(ApartmentState.STA);
+            _workerThread = thread;
+            thread.Start();
+
+            await startedTcs.Task;
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+    }
+
+    public async Task StopAsync()
+    {
+        await _lifecycleLock.WaitAsync();
+        try
+        {
+            await StopInternalAsync();
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+    }
+
+    private async Task StopInternalAsync()
+    {
+        var cts = _cts;
+        var thread = _workerThread;
+        _cts = null;
+        _workerThread = null;
+        _activeCameraId = null;
+
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+                // 忽略已取消状态
+            }
+        }
+
+        if (thread is not null && thread.IsAlive)
+        {
+            await Task.Run(() => thread.Join(TimeSpan.FromSeconds(3)));
+        }
+
+        cts?.Dispose();
+    }
+
+    private void RunCaptureLoop(string cameraId, string cameraName, TaskCompletionSource<bool> startedTcs, CancellationToken ct)
+    {
+        IGraphBuilder? graph = null;
+        ICaptureGraphBuilder2? builder = null;
+        IBaseFilter? sourceFilter = null;
+        IBaseFilter? grabberFilter = null;
+        IBaseFilter? nullRenderer = null;
+        ISampleGrabber? grabber = null;
+        IMediaControl? control = null;
+
+        try
+        {
+            _logger.Info($"启动摄像头预览: name={cameraName}, id={cameraId}");
+            sourceFilter = ResolveAndBindSourceFilter(cameraId, cameraName);
+            if (sourceFilter is null)
+            {
+                throw new InvalidOperationException($"未找到匹配的摄像头设备: {cameraName}");
+            }
+
+            graph = (IGraphBuilder)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidFilterGraph)!)!;
+            builder = (ICaptureGraphBuilder2)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidCaptureGraphBuilder2)!)!;
+            ThrowIfFailed(builder.SetFiltergraph(graph), "SetFiltergraph");
+
+            grabberFilter = (IBaseFilter)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidSampleGrabber)!)!;
+            grabber = (ISampleGrabber)grabberFilter;
+            nullRenderer = (IBaseFilter)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidNullRenderer)!)!;
+
+            ThrowIfFailed(graph.AddFilter(sourceFilter, "PreviewSource"), "AddFilter(Source)");
+            ThrowIfFailed(graph.AddFilter(grabberFilter, "PreviewGrabber"), "AddFilter(Grabber)");
+            ThrowIfFailed(graph.AddFilter(nullRenderer, "PreviewNullRenderer"), "AddFilter(NullRenderer)");
+
+            var reqMt = new AMMediaType
+            {
+                majorType = MediaTypeVideo,
+                subType = MediaSubTypeRgb24
+            };
+            ThrowIfFailed(grabber.SetMediaType(reqMt), "SetMediaType(RGB24)");
+            ThrowIfFailed(grabber.SetOneShot(false), "SetOneShot");
+            ThrowIfFailed(grabber.SetBufferSamples(true), "SetBufferSamples");
+
+            var hr = RenderPreviewStream(builder, sourceFilter, grabberFilter, nullRenderer);
+            ThrowIfFailed(hr, "RenderStream");
+
+            var connMt = new AMMediaType();
+            int width;
+            int height;
+            bool bottomUp;
+            try
+            {
+                ThrowIfFailed(grabber.GetConnectedMediaType(connMt), "GetConnectedMediaType");
+                (width, height, bottomUp) = ExtractDimensions(connMt);
+            }
+            finally
+            {
+                connMt.Free();
+            }
+
+            control = (IMediaControl)graph;
+            ThrowIfFailed(control.Run(), "IMediaControl.Run");
+            _logger.Info($"摄像头预览已就绪: name={cameraName}, size={width}x{height}, bottomUp={bottomUp}");
+            startedTcs.TrySetResult(true);
+
+            int stride = (width * 3 + 3) & ~3;
+            int expectedBytes = stride * height;
+            byte[] rawBuffer = new byte[expectedBytes];
+            byte[] topDownBuffer = new byte[expectedBytes];
+            IntPtr unmanagedRaw = Marshal.AllocHGlobal(expectedBytes);
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    int bufSize = 0;
+                    int sizeHr = grabber.GetCurrentBuffer(ref bufSize, IntPtr.Zero);
+                    if (sizeHr == VfwEWrongState || bufSize <= 0)
+                    {
+                        WaitInterval(ct);
+                        continue;
+                    }
+                    if (sizeHr < 0)
+                    {
+                        WaitInterval(ct);
+                        continue;
+                    }
+
+                    if (bufSize > rawBuffer.Length)
+                    {
+                        rawBuffer = new byte[bufSize];
+                        Marshal.FreeHGlobal(unmanagedRaw);
+                        unmanagedRaw = Marshal.AllocHGlobal(bufSize);
+                    }
+
+                    int copied = bufSize;
+                    int readHr = grabber.GetCurrentBuffer(ref copied, unmanagedRaw);
+                    if (readHr >= 0 && copied >= expectedBytes)
+                    {
+                        Marshal.Copy(unmanagedRaw, rawBuffer, 0, expectedBytes);
+                        if (bottomUp)
+                        {
+                            for (int y = 0; y < height; y++)
+                            {
+                                Buffer.BlockCopy(rawBuffer, (height - 1 - y) * stride, topDownBuffer, y * stride, stride);
+                            }
+                        }
+                        else
+                        {
+                            Buffer.BlockCopy(rawBuffer, 0, topDownBuffer, 0, expectedBytes);
+                        }
+
+                        var frameCopy = new byte[expectedBytes];
+                        Buffer.BlockCopy(topDownBuffer, 0, frameCopy, 0, expectedBytes);
+                        FrameArrived?.Invoke(this, new CameraFrameEventArgs
+                        {
+                            Bgr24Data = frameCopy,
+                            Width = width,
+                            Height = height,
+                            Stride = stride
+                        });
+                    }
+
+                    WaitInterval(ct);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(unmanagedRaw);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            startedTcs.TrySetResult(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"摄像头预览失败: name={cameraName}, error={ex.Message}");
+            _logger.Error("摄像头预览异常详情", ex);
+            startedTcs.TrySetResult(false);
+            if (!ct.IsCancellationRequested)
+            {
+                PreviewFailed?.Invoke(this, ex.Message);
+            }
+        }
+        finally
+        {
+            try
+            {
+                control?.Stop();
+            }
+            catch
+            {
+                // 忽略停止阶段异常
+            }
+
+            ReleaseComObject(control);
+            ReleaseComObject(grabber);
+            ReleaseComObject(nullRenderer);
+            ReleaseComObject(grabberFilter);
+            ReleaseComObject(sourceFilter);
+            ReleaseComObject(builder);
+            ReleaseComObject(graph);
+            _logger.Info($"摄像头预览已停止并释放资源: name={cameraName}");
+        }
+    }
+
+    private static void WaitInterval(CancellationToken ct)
+    {
+        if (ct.WaitHandle.WaitOne(PreviewFrameIntervalMs))
+        {
+            ct.ThrowIfCancellationRequested();
+        }
+    }
+
+    private static int RenderPreviewStream(
+        ICaptureGraphBuilder2 builder,
+        IBaseFilter sourceFilter,
+        IBaseFilter grabberFilter,
+        IBaseFilter nullRenderer)
+    {
+        IntPtr pCategory = Marshal.AllocHGlobal(Marshal.SizeOf<Guid>());
+        IntPtr pMediaType = Marshal.AllocHGlobal(Marshal.SizeOf<Guid>());
+        try
+        {
+            Marshal.StructureToPtr(PinCategoryCapture, pCategory, false);
+            Marshal.StructureToPtr(MediaTypeVideo, pMediaType, false);
+            int hr = builder.RenderStream(pCategory, pMediaType, sourceFilter, grabberFilter, nullRenderer);
+            if (hr < 0)
+            {
+                // 兼容 OBS Virtual Camera 等未标注 PIN_CATEGORY_CAPTURE 的虚拟摄像头
+                hr = builder.RenderStream(IntPtr.Zero, pMediaType, sourceFilter, grabberFilter, nullRenderer);
+            }
+            return hr;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pCategory);
+            Marshal.FreeHGlobal(pMediaType);
+        }
+    }
+
+    private static (int width, int height, bool bottomUp) ExtractDimensions(AMMediaType mt)
+    {
+        BitmapInfoHeader bmi;
+        if (mt.formatType == FormatVideoInfo && mt.formatPtr != IntPtr.Zero && mt.formatSize >= Marshal.SizeOf<VideoInfoHeader>())
+        {
+            var vih = Marshal.PtrToStructure<VideoInfoHeader>(mt.formatPtr);
+            bmi = vih.BmiHeader;
+        }
+        else if (mt.formatType == FormatVideoInfo2 && mt.formatPtr != IntPtr.Zero && mt.formatSize >= Marshal.SizeOf<VideoInfoHeader2>())
+        {
+            var vih2 = Marshal.PtrToStructure<VideoInfoHeader2>(mt.formatPtr);
+            bmi = vih2.BmiHeader;
+        }
+        else
+        {
+            throw new NotSupportedException($"不支持的视频格式类型: {mt.formatType}");
+        }
+
+        int width = bmi.Width;
+        int height = Math.Abs(bmi.Height);
+        bool bottomUp = bmi.Height > 0;
+        if (width < 2 || height < 2)
+        {
+            throw new InvalidOperationException($"无效的视频帧尺寸: {width}x{height}");
+        }
+        return (width, height, bottomUp);
+    }
+
+    private static IBaseFilter? ResolveAndBindSourceFilter(string cameraId, string cameraName)
+    {
+        var rawSelector = cameraId.StartsWith("dshow:", StringComparison.OrdinalIgnoreCase)
+            ? cameraId["dshow:".Length..]
+            : cameraId;
+
+        var devEnum = (ICreateDevEnum)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidSystemDeviceEnum)!)!;
+        IEnumMoniker? enumMoniker = null;
+        IBindCtx? bindCtx = null;
+        IMoniker? nameFallback = null;
+
+        try
+        {
+            var category = ClsidVideoInputDeviceCategory;
+            int hr = devEnum.CreateClassEnumerator(ref category, out enumMoniker, 0);
+            if (hr != 0 || enumMoniker is null)
+            {
+                return null;
+            }
+
+            int bindHr = CreateBindCtx(0, out bindCtx);
+            if (bindHr < 0 || bindCtx is null)
+            {
+                return null;
+            }
+            var monikers = new IMoniker[1];
+            var bagGuid = typeof(IPropertyBag).GUID;
+            var filterGuid = IidIBaseFilter;
+
+            while (enumMoniker.Next(1, monikers, IntPtr.Zero) == 0 && monikers[0] is not null)
+            {
+                var moniker = monikers[0];
+                try
+                {
+                    string? dispName = null;
+                    try
+                    {
+                        moniker.GetDisplayName(bindCtx, null, out dispName);
+                    }
+                    catch
+                    {
+                        dispName = null;
+                    }
+
+                    string? friendlyName = null;
+                    string? devicePath = null;
+                    try
+                    {
+                        moniker.BindToStorage(bindCtx, null, ref bagGuid, out object bagObj);
+                        if (bagObj is IPropertyBag bag)
+                        {
+                            try
+                            {
+                                if (bag.Read("FriendlyName", out object fnObj, IntPtr.Zero) == 0 && fnObj is string fn)
+                                {
+                                    friendlyName = fn;
+                                }
+                                if (bag.Read("DevicePath", out object dpObj, IntPtr.Zero) == 0 && dpObj is string dp)
+                                {
+                                    devicePath = dp;
+                                }
+                            }
+                            finally
+                            {
+                                ReleaseComObject(bag);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // 部分虚拟摄像头可能未实现 DevicePath
+                    }
+
+                    bool exactMatch =
+                        (!string.IsNullOrEmpty(rawSelector) && string.Equals(dispName, rawSelector, StringComparison.OrdinalIgnoreCase)) ||
+                        (!string.IsNullOrEmpty(rawSelector) && string.Equals(devicePath, rawSelector, StringComparison.OrdinalIgnoreCase));
+
+                    if (exactMatch)
+                    {
+                        moniker.BindToObject(bindCtx, null, ref filterGuid, out object filterObj);
+                        return filterObj as IBaseFilter;
+                    }
+
+                    if (nameFallback is null &&
+                        ((!string.IsNullOrEmpty(cameraName) && string.Equals(friendlyName, cameraName, StringComparison.OrdinalIgnoreCase)) ||
+                         (!string.IsNullOrEmpty(rawSelector) && string.Equals(friendlyName, rawSelector, StringComparison.OrdinalIgnoreCase))))
+                    {
+                        nameFallback = moniker;
+                        moniker = null!;
+                    }
+                }
+                finally
+                {
+                    if (moniker is not null)
+                    {
+                        ReleaseComObject(moniker);
+                    }
+                }
+            }
+
+            if (nameFallback is not null)
+            {
+                nameFallback.BindToObject(bindCtx, null, ref filterGuid, out object filterObj);
+                return filterObj as IBaseFilter;
+            }
+            return null;
+        }
+        finally
+        {
+            ReleaseComObject(nameFallback);
+            ReleaseComObject(bindCtx);
+            ReleaseComObject(enumMoniker);
+            ReleaseComObject(devEnum);
+        }
+    }
+
+    private static void ThrowIfFailed(int hr, string stage)
+    {
+        if (hr < 0)
+        {
+            Marshal.ThrowExceptionForHR(hr, new IntPtr(-1));
+            throw new COMException($"{stage} 失败 (0x{hr:X8})", hr);
+        }
+    }
+
+    private static void ReleaseComObject(object? obj)
+    {
+        if (obj is not null && Marshal.IsComObject(obj))
+        {
+            Marshal.FinalReleaseComObject(obj);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        StopInternalAsync().GetAwaiter().GetResult();
+        _lifecycleLock.Dispose();
+    }
+
+    [DllImport("ole32.dll")]
+    private static extern int CreateBindCtx(uint reserved, out IBindCtx ppbc);
+
+    [ComImport, Guid("29840822-5B84-11D0-BD3B-00A0C911CE86"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ICreateDevEnum
+    {
+        [PreserveSig]
+        int CreateClassEnumerator(ref Guid pType, out IEnumMoniker? ppEnumMoniker, int dwFlags);
+    }
+
+    [ComImport, Guid("55272A00-42CB-11CE-8135-00AA004BB851"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyBag
+    {
+        [PreserveSig]
+        int Read([MarshalAs(UnmanagedType.LPWStr)] string pszPropName, [MarshalAs(UnmanagedType.Struct)] out object pVar, IntPtr pErrorLog);
+
+        [PreserveSig]
+        int Write([MarshalAs(UnmanagedType.LPWStr)] string pszPropName, [In, MarshalAs(UnmanagedType.Struct)] ref object pVar);
+    }
+
+    [ComImport, Guid("56A86895-0AD4-11CE-B03A-0020AF0BA770"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IBaseFilter
+    {
+    }
+
+    [ComImport, Guid("56A868A9-0AD4-11CE-B03A-0020AF0BA770"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IGraphBuilder
+    {
+        [PreserveSig]
+        int AddFilter([In] IBaseFilter pFilter, [In, MarshalAs(UnmanagedType.LPWStr)] string pName);
+        [PreserveSig]
+        int RemoveFilter([In] IBaseFilter pFilter);
+        [PreserveSig]
+        int EnumFilters(out IntPtr ppEnum);
+        [PreserveSig]
+        int FindFilterByName([In, MarshalAs(UnmanagedType.LPWStr)] string pName, out IBaseFilter? ppFilter);
+        [PreserveSig]
+        int ConnectDirect(IntPtr ppinOut, IntPtr ppinIn, IntPtr pmt);
+        [PreserveSig]
+        int Reconnect(IntPtr ppin);
+        [PreserveSig]
+        int Disconnect(IntPtr ppin);
+        [PreserveSig]
+        int SetDefaultSyncSource();
+    }
+
+    [ComImport, Guid("93E5A4E0-2D50-11D2-ABFA-00A0C9C6E38D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ICaptureGraphBuilder2
+    {
+        [PreserveSig]
+        int SetFiltergraph([In] IGraphBuilder pfg);
+        [PreserveSig]
+        int GetFiltergraph(out IGraphBuilder ppfg);
+        [PreserveSig]
+        int SetOutputFileName(ref Guid pType, [In, MarshalAs(UnmanagedType.LPWStr)] string lpstrFile, out IBaseFilter ppf, out IntPtr ppSink);
+        [PreserveSig]
+        int FindInterface(IntPtr pCategory, IntPtr pType, [In] IBaseFilter pf, ref Guid riid, out IntPtr ppint);
+        [PreserveSig]
+        int RenderStream([In] IntPtr pCategory, [In] IntPtr pType, [In, MarshalAs(UnmanagedType.IUnknown)] object pSource, [In] IBaseFilter? pfCompressor, [In] IBaseFilter? pfRenderer);
+    }
+
+    [ComImport, Guid("56A868B1-0AD4-11CE-B03A-0020AF0BA770"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface IMediaControl
+    {
+        [PreserveSig]
+        int Run();
+        [PreserveSig]
+        int Pause();
+        [PreserveSig]
+        int Stop();
+    }
+
+    [ComImport, Guid("6B652FFF-11FE-4FCE-92AD-0266B5D7C78F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ISampleGrabber
+    {
+        [PreserveSig]
+        int SetOneShot([MarshalAs(UnmanagedType.Bool)] bool oneShot);
+        [PreserveSig]
+        int SetMediaType([In, MarshalAs(UnmanagedType.LPStruct)] AMMediaType pType);
+        [PreserveSig]
+        int GetConnectedMediaType([Out, MarshalAs(UnmanagedType.LPStruct)] AMMediaType pType);
+        [PreserveSig]
+        int SetBufferSamples([MarshalAs(UnmanagedType.Bool)] bool bufferThem);
+        [PreserveSig]
+        int GetCurrentBuffer(ref int pBufferSize, IntPtr pBuffer);
+        [PreserveSig]
+        int GetCurrentSample(out IntPtr ppSample);
+        [PreserveSig]
+        int SetCallback(IntPtr pCallback, int whichMethodToCallback);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private sealed class AMMediaType
+    {
+        public Guid majorType;
+        public Guid subType;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fixedSizeSamples;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool temporalCompression;
+        public int sampleSize;
+        public Guid formatType;
+        public IntPtr unkPtr;
+        public int formatSize;
+        public IntPtr formatPtr;
+
+        public void Free()
+        {
+            if (formatSize != 0 && formatPtr != IntPtr.Zero)
+            {
+                Marshal.FreeCoTaskMem(formatPtr);
+                formatSize = 0;
+                formatPtr = IntPtr.Zero;
+            }
+            if (unkPtr != IntPtr.Zero)
+            {
+                Marshal.Release(unkPtr);
+                unkPtr = IntPtr.Zero;
+            }
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BitmapInfoHeader
+    {
+        public int Size;
+        public int Width;
+        public int Height;
+        public short Planes;
+        public short BitCount;
+        public int Compression;
+        public int SizeImage;
+        public int XPelsPerMeter;
+        public int YPelsPerMeter;
+        public int ClrUsed;
+        public int ClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VideoInfoHeader
+    {
+        public Rect SrcRect;
+        public Rect TargetRect;
+        public int BitRate;
+        public int BitErrorRate;
+        public long AvgTimePerFrame;
+        public BitmapInfoHeader BmiHeader;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VideoInfoHeader2
+    {
+        public Rect SrcRect;
+        public Rect TargetRect;
+        public int BitRate;
+        public int BitErrorRate;
+        public long AvgTimePerFrame;
+        public int InterlaceFlags;
+        public int CopyProtectFlags;
+        public int PictAspectRatioX;
+        public int PictAspectRatioY;
+        public int ControlFlags;
+        public int Reserved2;
+        public BitmapInfoHeader BmiHeader;
+    }
+}

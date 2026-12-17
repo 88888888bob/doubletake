@@ -3,9 +3,9 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Doubletake AirPlay 投屏控制台"
         Width="1020"
-        Height="740"
+        Height="780"
         MinWidth="860"
-        MinHeight="620"
+        MinHeight="640"
         Icon="pack://application:,,,/Assets/app.ico"
         Background="{StaticResource AppBackgroundBrush}"
         WindowStartupLocation="CenterScreen">
@@ -174,6 +174,70 @@
                                            Text="未检测到可用摄像头，请连接设备后点击“刷新采集源”" />
                             </Border>
                         </Grid>
+
+                        <!-- 摄像头本地预览（仅摄像头模式可见，投屏时自动暂停） -->
+                        <Border Margin="0,8,0,0"
+                                Padding="8"
+                                Background="#F8FAFC"
+                                BorderBrush="{StaticResource CardBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Visibility="{Binding IsCameraMode, Converter={StaticResource BoolToVis}}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0"
+                                               VerticalAlignment="Center"
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               Text="{Binding CameraPreviewStatusText}"
+                                               ToolTip="{Binding CameraPreviewStatusText}" />
+                                    <CheckBox Grid.Column="1"
+                                              Margin="8,0,10,0"
+                                              VerticalAlignment="Center"
+                                              FontSize="12"
+                                              Content="镜像"
+                                              IsChecked="{Binding IsCameraPreviewMirrored}" />
+                                    <Button Grid.Column="2"
+                                            Padding="8,3"
+                                            FontSize="11"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Content="{Binding CameraPreviewToggleLabel}"
+                                            Command="{Binding ToggleCameraPreviewCommand}" />
+                                </Grid>
+
+                                <Border Height="156"
+                                        Background="#0F172A"
+                                        CornerRadius="6"
+                                        ClipToBounds="True">
+                                    <Grid>
+                                        <Image Source="{Binding CameraPreviewFrame}"
+                                               Stretch="Uniform"
+                                               RenderOptions.BitmapScalingMode="Linear"
+                                               RenderTransformOrigin="0.5,0.5"
+                                               Visibility="{Binding IsCameraPreviewActive, Converter={StaticResource BoolToVis}}">
+                                            <Image.RenderTransform>
+                                                <ScaleTransform ScaleX="{Binding CameraPreviewScaleX}" ScaleY="1" />
+                                            </Image.RenderTransform>
+                                        </Image>
+                                        <TextBlock HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   Margin="12"
+                                                   FontSize="12"
+                                                   Foreground="#94A3B8"
+                                                   TextAlignment="Center"
+                                                   TextWrapping="Wrap"
+                                                   Text="{Binding CameraPreviewStatusText}"
+                                                   Visibility="{Binding ShowCameraPreviewPlaceholder, Converter={StaticResource BoolToVis}}" />
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+                        </Border>
 
                         <!-- 音频源模式 -->
                         <StackPanel Orientation="Horizontal" Margin="0,10,0,6">

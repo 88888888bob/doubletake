@@ -1,6 +1,9 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using DoubletakeGui.Models;
 using DoubletakeGui.Services;
@@ -22,6 +25,7 @@ public sealed class MainViewModel : ViewModelBase
     private readonly AppLogger _logger;
     private readonly SettingsStore _settingsStore;
     private readonly DoubletakeCliService _cli;
+    private readonly CameraPreviewService _cameraPreview;
     private readonly DispatcherTimer _pollTimer;
     private readonly SemaphoreSlim _pollSemaphore = new(1, 1);
     private readonly HashSet<string> _promptedPinTargets = new(StringComparer.OrdinalIgnoreCase);
@@ -57,6 +61,18 @@ public sealed class MainViewModel : ViewModelBase
     private bool _noAudio;
     private bool _debugLogging;
     private bool _suppressSave;
+    private WriteableBitmap? _cameraPreviewFrame;
+    private CameraFrameEventArgs? _pendingPreviewFrame;
+    private int _previewRenderScheduled;
+    private bool _isCameraPreviewEnabled = true;
+    private bool _isCameraPreviewActive;
+    private bool _isCameraPreviewMirrored;
+    private string _cameraPreviewStatusText = "等待摄像头就绪";
+    private bool _isWindowMinimized;
+    private bool _isStartingCameraCast;
+    private bool _wasCameraStreaming;
+    private string? _previewTargetCameraId;
+    private int _previewGeneration;
 
     public ObservableCollection<CaptureDisplay> Displays { get; } = [];
     public ObservableCollection<CaptureCamera> Cameras { get; } = [];
@@ -146,8 +162,64 @@ public sealed class MainViewModel : ViewModelBase
                 }
                 SaveSettings();
                 RefreshCommandStates();
+                SyncCameraPreviewState();
             }
         }
+    }
+
+    public WriteableBitmap? CameraPreviewFrame
+    {
+        get => _cameraPreviewFrame;
+        private set => SetProperty(ref _cameraPreviewFrame, value);
+    }
+
+    public bool IsCameraPreviewEnabled
+    {
+        get => _isCameraPreviewEnabled;
+        set
+        {
+            if (SetProperty(ref _isCameraPreviewEnabled, value))
+            {
+                OnPropertyChanged(nameof(CameraPreviewToggleLabel));
+                SyncCameraPreviewState();
+            }
+        }
+    }
+
+    public bool IsCameraPreviewActive
+    {
+        get => _isCameraPreviewActive;
+        private set
+        {
+            if (SetProperty(ref _isCameraPreviewActive, value))
+            {
+                OnPropertyChanged(nameof(ShowCameraPreviewPlaceholder));
+            }
+        }
+    }
+
+    public bool ShowCameraPreviewPlaceholder => !IsCameraPreviewActive;
+
+    public bool IsCameraPreviewMirrored
+    {
+        get => _isCameraPreviewMirrored;
+        set
+        {
+            if (SetProperty(ref _isCameraPreviewMirrored, value))
+            {
+                OnPropertyChanged(nameof(CameraPreviewScaleX));
+            }
+        }
+    }
+
+    public double CameraPreviewScaleX => IsCameraPreviewMirrored ? -1.0 : 1.0;
+
+    public string CameraPreviewToggleLabel => IsCameraPreviewEnabled ? "关闭预览" : "开启预览";
+
+    public string CameraPreviewStatusText
+    {
+        get => _cameraPreviewStatusText;
+        private set => SetProperty(ref _cameraPreviewStatusText, value);
     }
 
     public AudioInputDevice? SelectedMic
@@ -245,6 +317,7 @@ public sealed class MainViewModel : ViewModelBase
         OnPropertyChanged(nameof(ShowNoCameraHint));
         SaveSettings();
         RefreshCommandStates();
+        SyncCameraPreviewState();
     }
 
     private void SetAudioSourceMode(string mode)
@@ -393,12 +466,16 @@ public sealed class MainViewModel : ViewModelBase
     public RelayCommand BrowseExeCommand { get; }
     public RelayCommand ClearLogsCommand { get; }
     public RelayCommand OpenLogFolderCommand { get; }
+    public RelayCommand ToggleCameraPreviewCommand { get; }
 
     public MainViewModel(AppLogger logger, SettingsStore settingsStore, DoubletakeCliService cli)
     {
         _logger = logger;
         _settingsStore = settingsStore;
         _cli = cli;
+        _cameraPreview = new CameraPreviewService(_logger);
+        _cameraPreview.FrameArrived += OnCameraPreviewFrameArrived;
+        _cameraPreview.PreviewFailed += OnCameraPreviewFailed;
 
         _suppressSave = true;
         try
@@ -462,6 +539,7 @@ public sealed class MainViewModel : ViewModelBase
         BrowseExeCommand = new RelayCommand(BrowseExe);
         ClearLogsCommand = new RelayCommand(() => _logger.ClearUiEntries());
         OpenLogFolderCommand = new RelayCommand(OpenLogFolder);
+        ToggleCameraPreviewCommand = new RelayCommand(() => IsCameraPreviewEnabled = !IsCameraPreviewEnabled);
 
         _pollTimer = new DispatcherTimer
         {
@@ -490,7 +568,19 @@ public sealed class MainViewModel : ViewModelBase
     {
         _pollTimer.Stop();
         _logger.Info("GUI 正在退出并清理后台资源...");
+        await StopCameraPreviewImmediateAsync("正在退出...");
+        _cameraPreview.Dispose();
         await _cli.StopOwnedDaemonAsync(DoubletakePath);
+    }
+
+    public void SetWindowMinimized(bool minimized)
+    {
+        if (_isWindowMinimized == minimized)
+        {
+            return;
+        }
+        _isWindowMinimized = minimized;
+        SyncCameraPreviewState();
     }
 
     private async Task EnsureDaemonAndLoadInitialDataAsync()
@@ -546,6 +636,8 @@ public sealed class MainViewModel : ViewModelBase
                 IsDaemonRunning = false;
                 DaemonStateText = "已停止";
                 Streams.Clear();
+                _wasCameraStreaming = false;
+                SyncCameraPreviewState();
                 StatusBanner = "Daemon 已停止。";
             }
             finally
@@ -672,6 +764,7 @@ public sealed class MainViewModel : ViewModelBase
         {
             _suppressSave = false;
         }
+        SyncCameraPreviewState();
     }
 
     private void ApplyMicsList(IReadOnlyList<AudioInputDevice> mics, string prevSelector)
@@ -907,8 +1000,17 @@ public sealed class MainViewModel : ViewModelBase
         }
 
         IsBusy = true;
+        var cameraCastRequested = IsCameraMode;
+        var connectSucceeded = false;
         try
         {
+            if (cameraCastRequested)
+            {
+                // 投屏绝对优先：先彻底释放本地预览，确保不与 doubletake.exe 争抢摄像头
+                _isStartingCameraCast = true;
+                await StopCameraPreviewImmediateAsync("投屏中，已暂停本地预览（优先保障投屏）");
+            }
+
             if (!await EnsureDaemonReadyAsync())
             {
                 return;
@@ -942,6 +1044,12 @@ public sealed class MainViewModel : ViewModelBase
                 return;
             }
 
+            connectSucceeded = true;
+            if (cameraCastRequested)
+            {
+                _wasCameraStreaming = true;
+            }
+
             if (result.Data is not null)
             {
                 ApplyStatusResponse(result.Data);
@@ -951,7 +1059,12 @@ public sealed class MainViewModel : ViewModelBase
         }
         finally
         {
+            _isStartingCameraCast = false;
             IsBusy = false;
+            if (cameraCastRequested && !connectSucceeded && !HasActiveCameraStream())
+            {
+                SyncCameraPreviewState();
+            }
         }
     }
 
@@ -1123,6 +1236,8 @@ public sealed class MainViewModel : ViewModelBase
                 IsDaemonRunning = false;
                 DaemonStateText = "未连接";
                 Streams.Clear();
+                _wasCameraStreaming = false;
+                SyncCameraPreviewState();
                 return;
             }
 
@@ -1303,6 +1418,207 @@ public sealed class MainViewModel : ViewModelBase
         }
 
         RefreshCommandStates();
+
+        var nowCameraStreaming = HasActiveCameraStream();
+        var pendingConnect = string.Equals(resp.State, "connecting", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(resp.State, "pin_required", StringComparison.OrdinalIgnoreCase);
+
+        if (nowCameraStreaming)
+        {
+            _wasCameraStreaming = true;
+            SyncCameraPreviewState();
+        }
+        else if (_wasCameraStreaming && !pendingConnect)
+        {
+            _wasCameraStreaming = false;
+            // 摄像头投屏停止后延迟 500ms 再恢复预览，留出 daemon 释放设备的时间
+            SyncCameraPreviewState(delayMs: 500);
+        }
+    }
+
+    private bool HasActiveCameraStream()
+        => Streams.Any(s => !string.IsNullOrWhiteSpace(s.Camera));
+
+    private bool ShouldRunCameraPreview()
+        => IsCameraMode
+           && IsCameraPreviewEnabled
+           && SelectedCamera is not null
+           && !_isWindowMinimized
+           && !_isStartingCameraCast
+           && !_wasCameraStreaming
+           && !HasActiveCameraStream();
+
+    private void SyncCameraPreviewState(int delayMs = 0)
+    {
+        if (!ShouldRunCameraPreview())
+        {
+            var reason = ResolvePreviewPausedReason();
+            _ = StopCameraPreviewImmediateAsync(reason);
+            return;
+        }
+
+        var targetCam = SelectedCamera!;
+        var targetId = targetCam.EffectiveSelector;
+        if (_cameraPreview.IsRunning && string.Equals(_previewTargetCameraId, targetId, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var gen = Interlocked.Increment(ref _previewGeneration);
+        _previewTargetCameraId = targetId;
+        _ = StartCameraPreviewAsync(targetCam, targetId, gen, delayMs);
+    }
+
+    private string ResolvePreviewPausedReason()
+    {
+        if (HasActiveCameraStream() || _isStartingCameraCast || _wasCameraStreaming)
+        {
+            return "投屏中，已暂停本地预览（优先保障投屏）";
+        }
+        if (_isWindowMinimized)
+        {
+            return "窗口已最小化，已暂停预览";
+        }
+        if (!IsCameraMode)
+        {
+            return "当前为屏幕投屏模式";
+        }
+        if (!IsCameraPreviewEnabled)
+        {
+            return "本地预览已关闭";
+        }
+        if (SelectedCamera is null)
+        {
+            return "未检测到可用摄像头";
+        }
+        return "未开启预览";
+    }
+
+    private async Task StartCameraPreviewAsync(CaptureCamera camera, string targetId, int generation, int delayMs)
+    {
+        try
+        {
+            if (delayMs > 0)
+            {
+                await Task.Delay(delayMs);
+            }
+            if (generation != Volatile.Read(ref _previewGeneration) || !ShouldRunCameraPreview())
+            {
+                return;
+            }
+
+            CameraPreviewStatusText = $"正在打开预览: {camera.Name}...";
+            IsCameraPreviewActive = false;
+            await _cameraPreview.StartAsync(camera.Id, camera.Name);
+
+            if (generation != Volatile.Read(ref _previewGeneration) || !ShouldRunCameraPreview())
+            {
+                await _cameraPreview.StopAsync();
+                return;
+            }
+
+            if (_cameraPreview.IsRunning)
+            {
+                CameraPreviewStatusText = $"预览中: {camera.Name}";
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error($"启动摄像头预览失败: id={targetId}", ex);
+            IsCameraPreviewActive = false;
+            CameraPreviewStatusText = $"预览不可用：{ex.Message}";
+        }
+    }
+
+    private async Task StopCameraPreviewImmediateAsync(string statusText)
+    {
+        Interlocked.Increment(ref _previewGeneration);
+        _previewTargetCameraId = null;
+        Interlocked.Exchange(ref _pendingPreviewFrame, null);
+        IsCameraPreviewActive = false;
+        CameraPreviewFrame = null;
+        CameraPreviewStatusText = statusText;
+        await _cameraPreview.StopAsync();
+    }
+
+    private void OnCameraPreviewFrameArrived(object? sender, CameraFrameEventArgs e)
+    {
+        if (!ShouldRunCameraPreview())
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _pendingPreviewFrame, e);
+        if (Interlocked.CompareExchange(ref _previewRenderScheduled, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted)
+        {
+            Interlocked.Exchange(ref _previewRenderScheduled, 0);
+            return;
+        }
+
+        dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+        {
+            try
+            {
+                var frame = Interlocked.Exchange(ref _pendingPreviewFrame, null);
+                if (frame is null || !ShouldRunCameraPreview())
+                {
+                    return;
+                }
+
+                if (_cameraPreviewFrame is null ||
+                    _cameraPreviewFrame.PixelWidth != frame.Width ||
+                    _cameraPreviewFrame.PixelHeight != frame.Height)
+                {
+                    var bmp = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgr24, null);
+                    CameraPreviewFrame = bmp;
+                }
+
+                _cameraPreviewFrame!.WritePixels(
+                    new Int32Rect(0, 0, frame.Width, frame.Height),
+                    frame.Bgr24Data,
+                    frame.Stride,
+                    0);
+
+                if (!IsCameraPreviewActive)
+                {
+                    IsCameraPreviewActive = true;
+                    if (SelectedCamera is not null)
+                    {
+                        CameraPreviewStatusText = $"预览中: {SelectedCamera.Name} ({frame.Width}x{frame.Height})";
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("渲染摄像头预览帧失败", ex);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _previewRenderScheduled, 0);
+            }
+        });
+    }
+
+    private void OnCameraPreviewFailed(object? sender, string message)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted)
+        {
+            return;
+        }
+
+        dispatcher.BeginInvoke(() =>
+        {
+            IsCameraPreviewActive = false;
+            CameraPreviewFrame = null;
+            CameraPreviewStatusText = $"预览不可用：{message}";
+        });
     }
 
     private void SyncStreamAliases()

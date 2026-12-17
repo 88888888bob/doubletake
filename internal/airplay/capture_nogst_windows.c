@@ -16,6 +16,8 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "camera_dshow_windows.h"
+
 // CLSID_CMSH264EncoderMFT from wmcodecdsp.h. That header pulls in legacy
 // DirectShow declarations that clash with icodecapi.h in newer MinGW headers.
 static const GUID dt_CMSH264EncoderMFT = {0x6ca50344, 0x051a, 0x4ded, {0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35}};
@@ -57,7 +59,9 @@ typedef struct DTWinVideo {
     BYTE *rgb;
     IMFMediaSource *cam_source;
     IMFSourceReader *cam_reader;
-    int cam_w, cam_h, cam_stride;
+    DTDShowCamera *cam_dshow;
+    BOOL cam_is_dshow;
+    int cam_w, cam_h, cam_stride, cam_bottom_up;
     BYTE *cam_nv12;
     BOOL cam_have_frame;
     BYTE *encoded;
@@ -88,6 +92,7 @@ void dt_win_video_close(DTWinVideo *video) {
     if (video->bitmap) DeleteObject(video->bitmap);
     if (video->target) DeleteDC(video->target);
     if (video->screen) ReleaseDC(NULL, video->screen);
+    if (video->cam_dshow) dt_win_dshow_camera_close(video->cam_dshow);
     if (video->cam_reader) IMFSourceReader_Release(video->cam_reader);
     if (video->cam_source) {
         IMFMediaSource_Shutdown(video->cam_source);
@@ -141,6 +146,18 @@ void dt_win_camera_list_free(DTWinCameraInfo *items, int count) {
     free(items);
 }
 
+static BOOL dt_win_camera_exists(const DTWinCameraInfo *items, int count, const char *device_path, const char *name) {
+    for (int i = 0; i < count; i++) {
+        if (device_path && device_path[0] && items[i].id && _stricmp(items[i].id, device_path) == 0) {
+            return TRUE;
+        }
+        if (name && name[0] && items[i].name && _stricmp(items[i].name, name) == 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 int32_t dt_win_camera_list(DTWinCameraInfo **out_items, int *out_count) {
     *out_items = NULL;
     *out_count = 0;
@@ -159,56 +176,92 @@ int32_t dt_win_camera_list(DTWinCameraInfo **out_items, int *out_count) {
     IMFActivate **devices = NULL;
     UINT32 count = 0;
     DTWinCameraInfo *items = NULL;
+    int valid = 0;
+    int cap = 0;
+    DTDShowCameraInfo *ds_items = NULL;
+    int ds_count = 0;
 
-    hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-    if (FAILED(hr)) goto done;
-    mf_init = TRUE;
-
-    hr = MFCreateAttributes(&attrs, 1);
-    if (SUCCEEDED(hr)) {
-        hr = IMFAttributes_SetGUID(attrs, &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+    HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (SUCCEEDED(mf_hr)) {
+        mf_init = TRUE;
+        mf_hr = MFCreateAttributes(&attrs, 1);
+        if (SUCCEEDED(mf_hr)) {
+            mf_hr = IMFAttributes_SetGUID(attrs, &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        }
+        if (SUCCEEDED(mf_hr)) {
+            mf_hr = MFEnumDeviceSources(attrs, &devices, &count);
+        }
     }
-    if (SUCCEEDED(hr)) {
-        hr = MFEnumDeviceSources(attrs, &devices, &count);
-    }
-    if (FAILED(hr) || count == 0) goto done;
 
-    items = calloc(count, sizeof(*items));
-    if (!items) {
-        hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(mf_hr) && count > 0) {
+        cap = (int)count;
+        items = calloc((size_t)cap, sizeof(*items));
+        if (!items) {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        for (UINT32 i = 0; i < count; i++) {
+            WCHAR *link = NULL;
+            WCHAR *name = NULL;
+            UINT32 len = 0;
+            if (SUCCEEDED(IMFAttributes_GetAllocatedString((IMFAttributes *)devices[i],
+                    &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link, &len))) {
+                items[valid].id = dt_win_utf16_to_utf8(link);
+                CoTaskMemFree(link);
+            }
+            len = 0;
+            if (SUCCEEDED(IMFAttributes_GetAllocatedString((IMFAttributes *)devices[i],
+                    &dt_MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &len))) {
+                items[valid].name = dt_win_utf16_to_utf8(name);
+                CoTaskMemFree(name);
+            }
+            if (items[valid].id && items[valid].id[0]) {
+                valid++;
+            } else {
+                free(items[valid].id);
+                free(items[valid].name);
+                items[valid].id = NULL;
+                items[valid].name = NULL;
+            }
+        }
+    }
+
+    HRESULT ds_hr = dt_win_dshow_camera_list(&ds_items, &ds_count);
+    if (SUCCEEDED(ds_hr) && ds_count > 0) {
+        for (int i = 0; i < ds_count; i++) {
+            if (!ds_items[i].id || !ds_items[i].id[0]) continue;
+            if (dt_win_camera_exists(items, valid, ds_items[i].device_path, ds_items[i].name)) continue;
+            if (valid == cap) {
+                int new_cap = cap == 0 ? ds_count : cap + ds_count;
+                DTWinCameraInfo *next = realloc(items, (size_t)new_cap * sizeof(*items));
+                if (!next) {
+                    hr = E_OUTOFMEMORY;
+                    goto done;
+                }
+                items = next;
+                cap = new_cap;
+            }
+            items[valid].id = ds_items[i].id;
+            items[valid].name = ds_items[i].name;
+            ds_items[i].id = NULL;
+            ds_items[i].name = NULL;
+            valid++;
+        }
+    }
+
+    if (valid == 0 && FAILED(mf_hr) && FAILED(ds_hr)) {
+        hr = mf_hr;
         goto done;
     }
-    int valid = 0;
-    for (UINT32 i = 0; i < count; i++) {
-        WCHAR *link = NULL;
-        WCHAR *name = NULL;
-        UINT32 len = 0;
-        if (SUCCEEDED(IMFAttributes_GetAllocatedString((IMFAttributes *)devices[i],
-                &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link, &len))) {
-            items[valid].id = dt_win_utf16_to_utf8(link);
-            CoTaskMemFree(link);
-        }
-        len = 0;
-        if (SUCCEEDED(IMFAttributes_GetAllocatedString((IMFAttributes *)devices[i],
-                &dt_MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &len))) {
-            items[valid].name = dt_win_utf16_to_utf8(name);
-            CoTaskMemFree(name);
-        }
-        if (items[valid].id && items[valid].id[0]) {
-            valid++;
-        } else {
-            free(items[valid].id);
-            free(items[valid].name);
-            items[valid].id = NULL;
-            items[valid].name = NULL;
-        }
-    }
+
     *out_items = items;
     *out_count = valid;
     items = NULL;
+    hr = S_OK;
 
 done:
-    if (items) dt_win_camera_list_free(items, (int)count);
+    if (ds_items) dt_win_dshow_camera_list_free(ds_items, ds_count);
+    if (items) dt_win_camera_list_free(items, valid);
     if (devices) {
         for (UINT32 i = 0; i < count; i++) {
             if (devices[i]) IMFActivate_Release(devices[i]);
@@ -249,6 +302,24 @@ static void dt_win_nv12_fill_black(BYTE *nv12, int w, int h) {
 }
 
 static HRESULT dt_win_camera_open(DTWinVideo *video, const char *camera_id) {
+    if (strncmp(camera_id, "dshow:", 6) == 0) {
+        HRESULT ds_hr = S_OK;
+        video->cam_is_dshow = TRUE;
+        video->cam_dshow = dt_win_dshow_camera_open(camera_id + 6, video->width, video->height,
+            &video->cam_w, &video->cam_h, &video->cam_bottom_up, &ds_hr);
+        if (!video->cam_dshow) {
+            return FAILED(ds_hr) ? ds_hr : E_FAIL;
+        }
+        video->cam_nv12 = malloc((size_t)(video->width * video->height * 3 / 2));
+        if (!video->cam_nv12) {
+            dt_win_dshow_camera_close(video->cam_dshow);
+            video->cam_dshow = NULL;
+            return E_OUTOFMEMORY;
+        }
+        dt_win_nv12_fill_black(video->cam_nv12, video->width, video->height);
+        return S_OK;
+    }
+
     WCHAR *target_id = dt_win_utf8_to_utf16(camera_id);
     if (!target_id) return E_OUTOFMEMORY;
 
@@ -550,7 +621,97 @@ static void dt_win_nv12_scale(DTWinVideo *video, const BYTE *src, int pitch) {
     }
 }
 
+static void dt_win_bgr24_to_nv12_scale(DTWinVideo *video, const BYTE *src, int sw, int sh, int bottom_up) {
+    int w = video->width, h = video->height;
+    if (sw < 2 || sh < 2 || w < 2 || h < 2) return;
+    int src_stride = (sw * 3 + 3) & ~3;
+    BYTE *dst_y = video->cam_nv12;
+    BYTE *dst_uv = video->cam_nv12 + (size_t)w * (size_t)h;
+
+    int dw = w, dh = h;
+    if ((int64_t)dw * sh > (int64_t)dh * sw) dw = (int)((int64_t)dh * sw / sh);
+    else dh = (int)((int64_t)dw * sh / sw);
+    dw &= ~1;
+    dh &= ~1;
+    if (dw < 2) dw = 2;
+    if (dh < 2) dh = 2;
+    int dx = ((w - dw) / 2) & ~1;
+    int dy = ((h - dh) / 2) & ~1;
+
+    for (int y = 0; y < dh; y += 2) {
+        int sy0 = y * sh / dh;
+        int sy1 = (y + 1) * sh / dh;
+        if (sy0 >= sh) sy0 = sh - 1;
+        if (sy1 >= sh) sy1 = sh - 1;
+        int row_idx0 = bottom_up ? (sh - 1 - sy0) : sy0;
+        int row_idx1 = bottom_up ? (sh - 1 - sy1) : sy1;
+        const BYTE *srow0 = src + (size_t)row_idx0 * (size_t)src_stride;
+        const BYTE *srow1 = src + (size_t)row_idx1 * (size_t)src_stride;
+        BYTE *dy0 = dst_y + (size_t)(dy + y) * (size_t)w + (size_t)dx;
+        BYTE *dy1 = dst_y + (size_t)(dy + y + 1) * (size_t)w + (size_t)dx;
+        BYTE *duv = dst_uv + (size_t)((dy + y) / 2) * (size_t)w + (size_t)dx;
+
+        for (int x = 0; x < dw; x += 2) {
+            int sx0 = x * sw / dw;
+            int sx1 = (x + 1) * sw / dw;
+            if (sx0 >= sw) sx0 = sw - 1;
+            if (sx1 >= sw) sx1 = sw - 1;
+
+            const BYTE *p00 = srow0 + sx0 * 3;
+            const BYTE *p01 = srow0 + sx1 * 3;
+            const BYTE *p10 = srow1 + sx0 * 3;
+            const BYTE *p11 = srow1 + sx1 * 3;
+
+            dy0[x] = (BYTE)(16 + ((66 * p00[2] + 129 * p00[1] + 25 * p00[0] + 128) >> 8));
+            dy0[x + 1] = (BYTE)(16 + ((66 * p01[2] + 129 * p01[1] + 25 * p01[0] + 128) >> 8));
+            dy1[x] = (BYTE)(16 + ((66 * p10[2] + 129 * p10[1] + 25 * p10[0] + 128) >> 8));
+            dy1[x + 1] = (BYTE)(16 + ((66 * p11[2] + 129 * p11[1] + 25 * p11[0] + 128) >> 8));
+
+            int r = p00[2] + p01[2] + p10[2] + p11[2];
+            int g = p00[1] + p01[1] + p10[1] + p11[1];
+            int b = p00[0] + p01[0] + p10[0] + p11[0];
+            duv[x] = (BYTE)(128 + ((-38 * r - 74 * g + 112 * b + 512) >> 10));
+            duv[x + 1] = (BYTE)(128 + ((112 * r - 94 * g - 18 * b + 512) >> 10));
+        }
+    }
+}
+
+static HRESULT dt_win_dshow_camera_frame(DTWinVideo *video, BYTE *dst_nv12) {
+    int attempts = video->cam_have_frame ? 1 : 100;
+    for (int i = 0; i < attempts; i++) {
+        uint8_t *buf = NULL;
+        int size = 0, bw = 0, bh = 0, bottom_up = 1;
+        HRESULT hr = dt_win_dshow_camera_read_bgr24(video->cam_dshow, &buf, &size, &bw, &bh, &bottom_up);
+        if (FAILED(hr)) return hr;
+        if (hr == S_OK && buf && bw >= 2 && bh >= 2) {
+            int needed = ((bw * 3 + 3) & ~3) * bh;
+            if (size >= needed) {
+                if (bw != video->cam_w || bh != video->cam_h) {
+                    video->cam_w = bw;
+                    video->cam_h = bh;
+                    video->cam_bottom_up = bottom_up;
+                    dt_win_nv12_fill_black(video->cam_nv12, video->width, video->height);
+                }
+                dt_win_bgr24_to_nv12_scale(video, buf, bw, bh, bottom_up);
+                video->cam_have_frame = TRUE;
+                memcpy(dst_nv12, video->cam_nv12, (size_t)(video->width * video->height * 3 / 2));
+                return S_OK;
+            }
+        }
+        if (video->cam_have_frame) {
+            memcpy(dst_nv12, video->cam_nv12, (size_t)(video->width * video->height * 3 / 2));
+            return S_OK;
+        }
+        Sleep(15);
+    }
+    memcpy(dst_nv12, video->cam_nv12, (size_t)(video->width * video->height * 3 / 2));
+    return S_OK;
+}
+
 static HRESULT dt_win_camera_frame(DTWinVideo *video, BYTE *dst_nv12) {
+    if (video->cam_is_dshow) {
+        return dt_win_dshow_camera_frame(video, dst_nv12);
+    }
     IMFSample *sample = NULL;
     DWORD flags = 0;
     HRESULT hr = S_OK;
