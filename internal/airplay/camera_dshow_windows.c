@@ -20,8 +20,14 @@ static const GUID dt_ds_CLSID_SampleGrabber = {0xC1F400A0, 0x3F08, 0x11D3, {0x9F
 static const GUID dt_ds_CLSID_NullRenderer = {0xC1F400A4, 0x3F08, 0x11D3, {0x9F, 0x0B, 0x00, 0x60, 0x08, 0x03, 0x9E, 0x37}};
 static const GUID dt_ds_IID_ISampleGrabber = {0x6B652FFF, 0x11FE, 0x4FCE, {0x92, 0xAD, 0x02, 0x66, 0xB5, 0xD7, 0xC7, 0x8F}};
 
+static const GUID dt_ds_GUID_NULL = {0x00000000, 0x0000, 0x0000, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
 static const GUID dt_ds_MEDIATYPE_Video = {0x73646976, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 static const GUID dt_ds_MEDIASUBTYPE_RGB24 = {0xE436EB7D, 0x524F, 0x11CE, {0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70}};
+static const GUID dt_ds_MEDIASUBTYPE_RGB32 = {0xE436EB7E, 0x524F, 0x11CE, {0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70}};
+static const GUID dt_ds_MEDIASUBTYPE_NV12 = {0x3231564E, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+static const GUID dt_ds_MEDIASUBTYPE_YUY2 = {0x32595559, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+static const GUID dt_ds_MEDIASUBTYPE_I420 = {0x30323449, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+static const GUID dt_ds_MEDIASUBTYPE_IYUV = {0x56555949, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 static const GUID dt_ds_FORMAT_VideoInfo = {0x05589F80, 0xC356, 0x11CE, {0xBF, 0x01, 0x00, 0xAA, 0x00, 0x55, 0x59, 0x5A}};
 static const GUID dt_ds_FORMAT_VideoInfo2 = {0xF72A76A0, 0xEB0A, 0x11D0, {0xAC, 0xE4, 0x00, 0x00, 0xC0, 0xCC, 0x16, 0xBA}};
 static const GUID dt_ds_PIN_CATEGORY_CAPTURE = {0xFB6C4281, 0x0353, 0x11D1, {0x90, 0x5F, 0x00, 0x00, 0xC0, 0xCC, 0x16, 0xBA}};
@@ -81,6 +87,7 @@ struct DTDShowCamera {
     int width;
     int height;
     int bottom_up;
+    int pixel_format;
     uint8_t *buf;
     int buf_cap;
 };
@@ -351,13 +358,135 @@ static HRESULT dt_ds_bind_source(const WCHAR *target, IBaseFilter **out_source) 
     return hr;
 }
 
+static int dt_ds_map_subtype(const GUID *sub) {
+    if (IsEqualGUID(sub, &dt_ds_MEDIASUBTYPE_RGB24)) return DT_DS_FMT_RGB24;
+    if (IsEqualGUID(sub, &dt_ds_MEDIASUBTYPE_RGB32)) return DT_DS_FMT_RGB32;
+    if (IsEqualGUID(sub, &dt_ds_MEDIASUBTYPE_NV12)) return DT_DS_FMT_NV12;
+    if (IsEqualGUID(sub, &dt_ds_MEDIASUBTYPE_YUY2)) return DT_DS_FMT_YUY2;
+    if (IsEqualGUID(sub, &dt_ds_MEDIASUBTYPE_I420) || IsEqualGUID(sub, &dt_ds_MEDIASUBTYPE_IYUV)) return DT_DS_FMT_I420;
+    return -1;
+}
+
+static void dt_ds_release_graph(DTDShowCamera *cam) {
+    if (!cam) return;
+    if (cam->control) {
+        IMediaControl_Stop(cam->control);
+        IMediaControl_Release(cam->control);
+        cam->control = NULL;
+    }
+    if (cam->grabber) {
+        cam->grabber->lpVtbl->Release(cam->grabber);
+        cam->grabber = NULL;
+    }
+    if (cam->null_renderer) {
+        IBaseFilter_Release(cam->null_renderer);
+        cam->null_renderer = NULL;
+    }
+    if (cam->grabber_filter) {
+        IBaseFilter_Release(cam->grabber_filter);
+        cam->grabber_filter = NULL;
+    }
+    if (cam->source) {
+        IBaseFilter_Release(cam->source);
+        cam->source = NULL;
+    }
+    if (cam->builder) {
+        ICaptureGraphBuilder2_Release(cam->builder);
+        cam->builder = NULL;
+    }
+    if (cam->graph) {
+        IGraphBuilder_Release(cam->graph);
+        cam->graph = NULL;
+    }
+}
+
+static HRESULT dt_ds_build_graph(DTDShowCamera *cam, const WCHAR *w_target, const GUID *req_subtype) {
+    HRESULT hr = dt_ds_bind_source(w_target, &cam->source);
+    if (FAILED(hr)) return hr;
+
+    hr = CoCreateInstance(&dt_ds_CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER,
+        &dt_ds_IID_IGraphBuilder, (void **)&cam->graph);
+    if (FAILED(hr)) return hr;
+
+    hr = CoCreateInstance(&dt_ds_CLSID_CaptureGraphBuilder2, NULL, CLSCTX_INPROC_SERVER,
+        &dt_ds_IID_ICaptureGraphBuilder2, (void **)&cam->builder);
+    if (FAILED(hr)) return hr;
+
+    hr = ICaptureGraphBuilder2_SetFiltergraph(cam->builder, cam->graph);
+    if (FAILED(hr)) return hr;
+
+    hr = CoCreateInstance(&dt_ds_CLSID_SampleGrabber, NULL, CLSCTX_INPROC_SERVER,
+        &dt_ds_IID_IBaseFilter, (void **)&cam->grabber_filter);
+    if (FAILED(hr)) return hr;
+
+    hr = IBaseFilter_QueryInterface(cam->grabber_filter, &dt_ds_IID_ISampleGrabber, (void **)&cam->grabber);
+    if (FAILED(hr)) return hr;
+
+    hr = CoCreateInstance(&dt_ds_CLSID_NullRenderer, NULL, CLSCTX_INPROC_SERVER,
+        &dt_ds_IID_IBaseFilter, (void **)&cam->null_renderer);
+    if (FAILED(hr)) return hr;
+
+    hr = IGraphBuilder_AddFilter(cam->graph, cam->source, L"VideoSource");
+    if (FAILED(hr)) return hr;
+    hr = IGraphBuilder_AddFilter(cam->graph, cam->grabber_filter, L"SampleGrabber");
+    if (FAILED(hr)) return hr;
+    hr = IGraphBuilder_AddFilter(cam->graph, cam->null_renderer, L"NullRenderer");
+    if (FAILED(hr)) return hr;
+
+    AM_MEDIA_TYPE req_mt;
+    ZeroMemory(&req_mt, sizeof(req_mt));
+    req_mt.majortype = dt_ds_MEDIATYPE_Video;
+    req_mt.subtype = *req_subtype;
+    hr = cam->grabber->lpVtbl->SetMediaType(cam->grabber, &req_mt);
+    if (FAILED(hr)) return hr;
+    hr = cam->grabber->lpVtbl->SetOneShot(cam->grabber, FALSE);
+    if (FAILED(hr)) return hr;
+    hr = cam->grabber->lpVtbl->SetBufferSamples(cam->grabber, TRUE);
+    if (FAILED(hr)) return hr;
+
+    hr = ICaptureGraphBuilder2_RenderStream(cam->builder, &dt_ds_PIN_CATEGORY_CAPTURE,
+        &dt_ds_MEDIATYPE_Video, (IUnknown *)cam->source, cam->grabber_filter, cam->null_renderer);
+    if (FAILED(hr)) {
+        // Virtual cameras such as OBS Virtual Camera may expose an uncategorized output pin.
+        hr = ICaptureGraphBuilder2_RenderStream(cam->builder, NULL,
+            &dt_ds_MEDIATYPE_Video, (IUnknown *)cam->source, cam->grabber_filter, cam->null_renderer);
+    }
+    if (FAILED(hr)) return hr;
+
+    AM_MEDIA_TYPE conn_mt;
+    ZeroMemory(&conn_mt, sizeof(conn_mt));
+    hr = cam->grabber->lpVtbl->GetConnectedMediaType(cam->grabber, &conn_mt);
+    if (SUCCEEDED(hr)) {
+        const BITMAPINFOHEADER *bmi = NULL;
+        if (IsEqualGUID(&conn_mt.formattype, &dt_ds_FORMAT_VideoInfo) &&
+                conn_mt.cbFormat >= sizeof(VIDEOINFOHEADER) && conn_mt.pbFormat) {
+            bmi = &((const VIDEOINFOHEADER *)conn_mt.pbFormat)->bmiHeader;
+        } else if (IsEqualGUID(&conn_mt.formattype, &dt_ds_FORMAT_VideoInfo2) &&
+                conn_mt.cbFormat >= sizeof(DT_VIDEOINFOHEADER2_MIN) && conn_mt.pbFormat) {
+            bmi = &((const DT_VIDEOINFOHEADER2_MIN *)conn_mt.pbFormat)->bmiHeader;
+        }
+        cam->pixel_format = dt_ds_map_subtype(&conn_mt.subtype);
+        if (!bmi || bmi->biWidth < 2 || bmi->biHeight == 0) {
+            hr = E_FAIL;
+        } else {
+            cam->width = (int)bmi->biWidth;
+            cam->bottom_up = bmi->biHeight > 0 ? 1 : 0;
+            cam->height = bmi->biHeight > 0 ? (int)bmi->biHeight : (int)(-bmi->biHeight);
+            if (cam->height < 2) hr = E_FAIL;
+        }
+        dt_ds_free_media_type(&conn_mt);
+    }
+    return hr;
+}
+
 DTDShowCamera *dt_win_dshow_camera_open(const char *selector, int target_w, int target_h,
-        int *out_w, int *out_h, int *out_bottom_up, int32_t *status) {
+        int *out_w, int *out_h, int *out_bottom_up, int *out_fmt, int32_t *status) {
     (void)target_w;
     (void)target_h;
     *out_w = 0;
     *out_h = 0;
     *out_bottom_up = 1;
+    *out_fmt = DT_DS_FMT_RGB24;
     *status = E_FAIL;
 
     if (!selector || !selector[0]) {
@@ -390,83 +519,21 @@ DTDShowCamera *dt_win_dshow_camera_open(const char *selector, int target_w, int 
         return NULL;
     }
     cam->co_initialized = co_init;
+    cam->pixel_format = -1;
 
-    hr = dt_ds_bind_source(w_target, &cam->source);
+    // Prefer native uncompressed format (e.g. NV12 on OBS Virtual Camera) to avoid
+    // broken system color-space converters that produce VFW_E_WRONG_STATE on RGB24.
+    hr = dt_ds_build_graph(cam, w_target, &dt_ds_GUID_NULL);
+    if (SUCCEEDED(hr) && cam->pixel_format < 0) {
+        dt_ds_release_graph(cam);
+        hr = dt_ds_build_graph(cam, w_target, &dt_ds_MEDIASUBTYPE_RGB24);
+    }
     free(w_target);
     if (FAILED(hr)) goto fail;
-
-    hr = CoCreateInstance(&dt_ds_CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER,
-        &dt_ds_IID_IGraphBuilder, (void **)&cam->graph);
-    if (FAILED(hr)) goto fail;
-
-    hr = CoCreateInstance(&dt_ds_CLSID_CaptureGraphBuilder2, NULL, CLSCTX_INPROC_SERVER,
-        &dt_ds_IID_ICaptureGraphBuilder2, (void **)&cam->builder);
-    if (FAILED(hr)) goto fail;
-
-    hr = ICaptureGraphBuilder2_SetFiltergraph(cam->builder, cam->graph);
-    if (FAILED(hr)) goto fail;
-
-    hr = CoCreateInstance(&dt_ds_CLSID_SampleGrabber, NULL, CLSCTX_INPROC_SERVER,
-        &dt_ds_IID_IBaseFilter, (void **)&cam->grabber_filter);
-    if (FAILED(hr)) goto fail;
-
-    hr = IBaseFilter_QueryInterface(cam->grabber_filter, &dt_ds_IID_ISampleGrabber, (void **)&cam->grabber);
-    if (FAILED(hr)) goto fail;
-
-    hr = CoCreateInstance(&dt_ds_CLSID_NullRenderer, NULL, CLSCTX_INPROC_SERVER,
-        &dt_ds_IID_IBaseFilter, (void **)&cam->null_renderer);
-    if (FAILED(hr)) goto fail;
-
-    hr = IGraphBuilder_AddFilter(cam->graph, cam->source, L"VideoSource");
-    if (FAILED(hr)) goto fail;
-    hr = IGraphBuilder_AddFilter(cam->graph, cam->grabber_filter, L"SampleGrabber");
-    if (FAILED(hr)) goto fail;
-    hr = IGraphBuilder_AddFilter(cam->graph, cam->null_renderer, L"NullRenderer");
-    if (FAILED(hr)) goto fail;
-
-    AM_MEDIA_TYPE req_mt;
-    ZeroMemory(&req_mt, sizeof(req_mt));
-    req_mt.majortype = dt_ds_MEDIATYPE_Video;
-    req_mt.subtype = dt_ds_MEDIASUBTYPE_RGB24;
-    hr = cam->grabber->lpVtbl->SetMediaType(cam->grabber, &req_mt);
-    if (FAILED(hr)) goto fail;
-    hr = cam->grabber->lpVtbl->SetOneShot(cam->grabber, FALSE);
-    if (FAILED(hr)) goto fail;
-    hr = cam->grabber->lpVtbl->SetBufferSamples(cam->grabber, TRUE);
-    if (FAILED(hr)) goto fail;
-
-    hr = ICaptureGraphBuilder2_RenderStream(cam->builder, &dt_ds_PIN_CATEGORY_CAPTURE,
-        &dt_ds_MEDIATYPE_Video, (IUnknown *)cam->source, cam->grabber_filter, cam->null_renderer);
-    if (FAILED(hr)) {
-        // Virtual cameras such as OBS Virtual Camera may expose an uncategorized output pin.
-        hr = ICaptureGraphBuilder2_RenderStream(cam->builder, NULL,
-            &dt_ds_MEDIATYPE_Video, (IUnknown *)cam->source, cam->grabber_filter, cam->null_renderer);
+    if (cam->pixel_format < 0) {
+        hr = E_FAIL;
+        goto fail;
     }
-    if (FAILED(hr)) goto fail;
-
-    AM_MEDIA_TYPE conn_mt;
-    ZeroMemory(&conn_mt, sizeof(conn_mt));
-    hr = cam->grabber->lpVtbl->GetConnectedMediaType(cam->grabber, &conn_mt);
-    if (SUCCEEDED(hr)) {
-        const BITMAPINFOHEADER *bmi = NULL;
-        if (IsEqualGUID(&conn_mt.formattype, &dt_ds_FORMAT_VideoInfo) &&
-                conn_mt.cbFormat >= sizeof(VIDEOINFOHEADER) && conn_mt.pbFormat) {
-            bmi = &((const VIDEOINFOHEADER *)conn_mt.pbFormat)->bmiHeader;
-        } else if (IsEqualGUID(&conn_mt.formattype, &dt_ds_FORMAT_VideoInfo2) &&
-                conn_mt.cbFormat >= sizeof(DT_VIDEOINFOHEADER2_MIN) && conn_mt.pbFormat) {
-            bmi = &((const DT_VIDEOINFOHEADER2_MIN *)conn_mt.pbFormat)->bmiHeader;
-        }
-        if (!bmi || bmi->biWidth < 2 || bmi->biHeight == 0) {
-            hr = E_FAIL;
-        } else {
-            cam->width = (int)bmi->biWidth;
-            cam->bottom_up = bmi->biHeight > 0 ? 1 : 0;
-            cam->height = bmi->biHeight > 0 ? (int)bmi->biHeight : (int)(-bmi->biHeight);
-            if (cam->height < 2) hr = E_FAIL;
-        }
-        dt_ds_free_media_type(&conn_mt);
-    }
-    if (FAILED(hr)) goto fail;
 
     hr = IGraphBuilder_QueryInterface(cam->graph, &dt_ds_IID_IMediaControl, (void **)&cam->control);
     if (FAILED(hr)) goto fail;
@@ -477,6 +544,7 @@ DTDShowCamera *dt_win_dshow_camera_open(const char *selector, int target_w, int 
     *out_w = cam->width;
     *out_h = cam->height;
     *out_bottom_up = cam->bottom_up;
+    *out_fmt = cam->pixel_format;
     *status = S_OK;
     return cam;
 
@@ -486,8 +554,8 @@ fail:
     return NULL;
 }
 
-int32_t dt_win_dshow_camera_read_bgr24(DTDShowCamera *cam, uint8_t **out_buf, int *out_size,
-        int *out_w, int *out_h, int *out_bottom_up) {
+int32_t dt_win_dshow_camera_read_frame(DTDShowCamera *cam, uint8_t **out_buf, int *out_size,
+        int *out_w, int *out_h, int *out_bottom_up, int *out_fmt) {
     if (!cam || !cam->grabber) return E_POINTER;
     *out_buf = NULL;
     *out_size = 0;
@@ -518,21 +586,13 @@ int32_t dt_win_dshow_camera_read_bgr24(DTDShowCamera *cam, uint8_t **out_buf, in
     *out_w = cam->width;
     *out_h = cam->height;
     *out_bottom_up = cam->bottom_up;
+    *out_fmt = cam->pixel_format;
     return S_OK;
 }
 
 void dt_win_dshow_camera_close(DTDShowCamera *cam) {
     if (!cam) return;
-    if (cam->control) {
-        IMediaControl_Stop(cam->control);
-        IMediaControl_Release(cam->control);
-    }
-    if (cam->grabber) cam->grabber->lpVtbl->Release(cam->grabber);
-    if (cam->null_renderer) IBaseFilter_Release(cam->null_renderer);
-    if (cam->grabber_filter) IBaseFilter_Release(cam->grabber_filter);
-    if (cam->source) IBaseFilter_Release(cam->source);
-    if (cam->builder) ICaptureGraphBuilder2_Release(cam->builder);
-    if (cam->graph) IGraphBuilder_Release(cam->graph);
+    dt_ds_release_graph(cam);
     free(cam->buf);
     if (cam->co_initialized) CoUninitialize();
     free(cam);

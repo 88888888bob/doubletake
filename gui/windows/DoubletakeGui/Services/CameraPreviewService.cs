@@ -25,9 +25,24 @@ public sealed class CameraPreviewService : IDisposable
     private static readonly Guid IidIBaseFilter = new("56A86895-0AD4-11CE-B03A-0020AF0BA770");
     private static readonly Guid MediaTypeVideo = new("73646976-0000-0010-8000-00AA00389B71");
     private static readonly Guid MediaSubTypeRgb24 = new("E436EB7D-524F-11CE-9F53-0020AF0BA770");
+    private static readonly Guid MediaSubTypeRgb32 = new("E436EB7E-524F-11CE-9F53-0020AF0BA770");
+    private static readonly Guid MediaSubTypeNv12 = new("3231564E-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MediaSubTypeYuy2 = new("32595559-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MediaSubTypeI420 = new("30323449-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MediaSubTypeIyuv = new("56555949-0000-0010-8000-00AA00389B71");
     private static readonly Guid FormatVideoInfo = new("05589F80-C356-11CE-BF01-00AA0055595A");
     private static readonly Guid FormatVideoInfo2 = new("F72A76A0-EB0A-11D0-ACE4-0000C0CC16BA");
     private static readonly Guid PinCategoryCapture = new("FB6C4281-0353-11D1-905F-0000C0CC16BA");
+
+    private enum PreviewPixelFormat
+    {
+        Unsupported = 0,
+        Rgb24,
+        Rgb32,
+        Nv12,
+        Yuy2,
+        I420
+    }
 
     private const int VfwEWrongState = unchecked((int)0x80040227);
     private const int PreviewFrameIntervalMs = 50; // ~20 fps 预览足够流畅且低 CPU 占用
@@ -135,73 +150,86 @@ public sealed class CameraPreviewService : IDisposable
         try
         {
             _logger.Info($"启动摄像头预览: name={cameraName}, id={cameraId}");
-            sourceFilter = ResolveAndBindSourceFilter(cameraId, cameraName);
-            if (sourceFilter is null)
-            {
-                throw new InvalidOperationException($"未找到匹配的摄像头设备: {cameraName}");
-            }
-
-            graph = (IGraphBuilder)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidFilterGraph)!)!;
-            builder = (ICaptureGraphBuilder2)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidCaptureGraphBuilder2)!)!;
-            ThrowIfFailed(builder.SetFiltergraph(graph), "SetFiltergraph");
-
-            grabberFilter = (IBaseFilter)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidSampleGrabber)!)!;
-            grabber = (ISampleGrabber)grabberFilter;
-            nullRenderer = (IBaseFilter)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidNullRenderer)!)!;
-
-            ThrowIfFailed(graph.AddFilter(sourceFilter, "PreviewSource"), "AddFilter(Source)");
-            ThrowIfFailed(graph.AddFilter(grabberFilter, "PreviewGrabber"), "AddFilter(Grabber)");
-            ThrowIfFailed(graph.AddFilter(nullRenderer, "PreviewNullRenderer"), "AddFilter(NullRenderer)");
-
-            var reqMt = new AMMediaType
-            {
-                majorType = MediaTypeVideo,
-                subType = MediaSubTypeRgb24
-            };
-            ThrowIfFailed(grabber.SetMediaType(reqMt), "SetMediaType(RGB24)");
-            ThrowIfFailed(grabber.SetOneShot(false), "SetOneShot");
-            ThrowIfFailed(grabber.SetBufferSamples(true), "SetBufferSamples");
-
-            var hr = RenderPreviewStream(builder, sourceFilter, grabberFilter, nullRenderer);
-            ThrowIfFailed(hr, "RenderStream");
-
-            var connMt = new AMMediaType();
             int width;
             int height;
             bool bottomUp;
-            try
+            PreviewPixelFormat pixelFormat;
+            Guid connectedSubType;
+
+            // 先尝试直连设备原生未压缩格式（避免系统 NV12->RGB24 转换滤镜卡死无帧输出，如 OBS Virtual Camera）
+            BuildCaptureGraph(
+                cameraId,
+                cameraName,
+                Guid.Empty,
+                out graph,
+                out builder,
+                out sourceFilter,
+                out grabberFilter,
+                out nullRenderer,
+                out grabber,
+                out width,
+                out height,
+                out bottomUp,
+                out pixelFormat,
+                out connectedSubType);
+
+            if (pixelFormat == PreviewPixelFormat.Unsupported)
             {
-                ThrowIfFailed(grabber.GetConnectedMediaType(connMt), "GetConnectedMediaType");
-                (width, height, bottomUp) = ExtractDimensions(connMt);
-            }
-            finally
-            {
-                connMt.Free();
+                _logger.Info($"摄像头原生格式不受直接解码支持 ({connectedSubType})，回退请求 RGB24: name={cameraName}");
+                ReleaseComObjectsUnique(grabber, nullRenderer, grabberFilter, sourceFilter, builder, graph);
+                grabber = null;
+                nullRenderer = null;
+                grabberFilter = null;
+                sourceFilter = null;
+                builder = null;
+                graph = null;
+
+                BuildCaptureGraph(
+                    cameraId,
+                    cameraName,
+                    MediaSubTypeRgb24,
+                    out graph,
+                    out builder,
+                    out sourceFilter,
+                    out grabberFilter,
+                    out nullRenderer,
+                    out grabber,
+                    out width,
+                    out height,
+                    out bottomUp,
+                    out pixelFormat,
+                    out connectedSubType);
+                if (pixelFormat == PreviewPixelFormat.Unsupported)
+                {
+                    throw new NotSupportedException($"不支持的摄像头输出格式: {connectedSubType}");
+                }
             }
 
-            control = (IMediaControl)graph;
+            control = (IMediaControl)graph!;
             ThrowIfFailed(control.Run(), "IMediaControl.Run");
-            _logger.Info($"摄像头预览已就绪: name={cameraName}, size={width}x{height}, bottomUp={bottomUp}");
+            _logger.Info($"摄像头预览已就绪: name={cameraName}, format={pixelFormat}, size={width}x{height}, bottomUp={bottomUp}");
             startedTcs.TrySetResult(true);
 
-            int stride = (width * 3 + 3) & ~3;
-            int expectedBytes = stride * height;
-            byte[] rawBuffer = new byte[expectedBytes];
-            byte[] topDownBuffer = new byte[expectedBytes];
-            IntPtr unmanagedRaw = Marshal.AllocHGlobal(expectedBytes);
+            int dstStride = (width * 3 + 3) & ~3;
+            int dstBytes = dstStride * height;
+            int minSrcBytes = GetMinSourceBytes(pixelFormat, width, height);
+            byte[] rawBuffer = new byte[Math.Max(minSrcBytes, dstBytes)];
+            byte[] topDownBuffer = new byte[dstBytes];
+            IntPtr unmanagedRaw = Marshal.AllocHGlobal(rawBuffer.Length);
+            bool receivedAnyFrame = false;
+            int emptyPollCount = 0;
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
                     int bufSize = 0;
-                    int sizeHr = grabber.GetCurrentBuffer(ref bufSize, IntPtr.Zero);
-                    if (sizeHr == VfwEWrongState || bufSize <= 0)
+                    int sizeHr = grabber!.GetCurrentBuffer(ref bufSize, IntPtr.Zero);
+                    if (sizeHr == VfwEWrongState || bufSize <= 0 || sizeHr < 0)
                     {
-                        WaitInterval(ct);
-                        continue;
-                    }
-                    if (sizeHr < 0)
-                    {
+                        if (!receivedAnyFrame && ++emptyPollCount == 40)
+                        {
+                            _logger.Warn($"摄像头预览等待首帧超时: name={cameraName}, format={pixelFormat}, hr=0x{sizeHr:X8}, bufSize={bufSize}");
+                        }
                         WaitInterval(ct);
                         continue;
                     }
@@ -215,29 +243,20 @@ public sealed class CameraPreviewService : IDisposable
 
                     int copied = bufSize;
                     int readHr = grabber.GetCurrentBuffer(ref copied, unmanagedRaw);
-                    if (readHr >= 0 && copied >= expectedBytes)
+                    if (readHr >= 0 && copied >= minSrcBytes)
                     {
-                        Marshal.Copy(unmanagedRaw, rawBuffer, 0, expectedBytes);
-                        if (bottomUp)
-                        {
-                            for (int y = 0; y < height; y++)
-                            {
-                                Buffer.BlockCopy(rawBuffer, (height - 1 - y) * stride, topDownBuffer, y * stride, stride);
-                            }
-                        }
-                        else
-                        {
-                            Buffer.BlockCopy(rawBuffer, 0, topDownBuffer, 0, expectedBytes);
-                        }
+                        Marshal.Copy(unmanagedRaw, rawBuffer, 0, copied);
+                        ConvertToTopDownBgr24(pixelFormat, rawBuffer, copied, topDownBuffer, width, height, dstStride, bottomUp);
 
-                        var frameCopy = new byte[expectedBytes];
-                        Buffer.BlockCopy(topDownBuffer, 0, frameCopy, 0, expectedBytes);
+                        var frameCopy = new byte[dstBytes];
+                        Buffer.BlockCopy(topDownBuffer, 0, frameCopy, 0, dstBytes);
+                        receivedAnyFrame = true;
                         FrameArrived?.Invoke(this, new CameraFrameEventArgs
                         {
                             Bgr24Data = frameCopy,
                             Width = width,
                             Height = height,
-                            Stride = stride
+                            Stride = dstStride
                         });
                     }
 
@@ -277,6 +296,224 @@ public sealed class CameraPreviewService : IDisposable
             ReleaseComObjectsUnique(control, grabber, nullRenderer, grabberFilter, sourceFilter, builder, graph);
             _logger.Info($"摄像头预览已停止并释放资源: name={cameraName}");
         }
+    }
+
+    private static void BuildCaptureGraph(
+        string cameraId,
+        string cameraName,
+        Guid requestedSubType,
+        out IGraphBuilder? graph,
+        out ICaptureGraphBuilder2? builder,
+        out IBaseFilter? sourceFilter,
+        out IBaseFilter? grabberFilter,
+        out IBaseFilter? nullRenderer,
+        out ISampleGrabber? grabber,
+        out int width,
+        out int height,
+        out bool bottomUp,
+        out PreviewPixelFormat pixelFormat,
+        out Guid connectedSubType)
+    {
+        graph = null;
+        builder = null;
+        sourceFilter = null;
+        grabberFilter = null;
+        nullRenderer = null;
+        grabber = null;
+
+        sourceFilter = ResolveAndBindSourceFilter(cameraId, cameraName);
+        if (sourceFilter is null)
+        {
+            throw new InvalidOperationException($"未找到匹配的摄像头设备: {cameraName}");
+        }
+
+        graph = (IGraphBuilder)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidFilterGraph)!)!;
+        builder = (ICaptureGraphBuilder2)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidCaptureGraphBuilder2)!)!;
+        ThrowIfFailed(builder.SetFiltergraph(graph), "SetFiltergraph");
+
+        grabberFilter = (IBaseFilter)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidSampleGrabber)!)!;
+        grabber = (ISampleGrabber)grabberFilter;
+        nullRenderer = (IBaseFilter)Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidNullRenderer)!)!;
+
+        ThrowIfFailed(graph.AddFilter(sourceFilter, "PreviewSource"), "AddFilter(Source)");
+        ThrowIfFailed(graph.AddFilter(grabberFilter, "PreviewGrabber"), "AddFilter(Grabber)");
+        ThrowIfFailed(graph.AddFilter(nullRenderer, "PreviewNullRenderer"), "AddFilter(NullRenderer)");
+
+        var reqMt = new AMMediaType
+        {
+            majorType = MediaTypeVideo,
+            subType = requestedSubType
+        };
+        ThrowIfFailed(grabber.SetMediaType(reqMt), "SetMediaType");
+        ThrowIfFailed(grabber.SetOneShot(false), "SetOneShot");
+        ThrowIfFailed(grabber.SetBufferSamples(true), "SetBufferSamples");
+
+        var hr = RenderPreviewStream(builder, sourceFilter, grabberFilter, nullRenderer);
+        ThrowIfFailed(hr, "RenderStream");
+
+        var connMt = new AMMediaType();
+        try
+        {
+            ThrowIfFailed(grabber.GetConnectedMediaType(connMt), "GetConnectedMediaType");
+            connectedSubType = connMt.subType;
+            pixelFormat = MapSubType(connMt.subType);
+            (width, height, bottomUp) = ExtractDimensions(connMt);
+        }
+        finally
+        {
+            connMt.Free();
+        }
+    }
+
+    private static PreviewPixelFormat MapSubType(Guid subType)
+    {
+        if (subType == MediaSubTypeRgb24) return PreviewPixelFormat.Rgb24;
+        if (subType == MediaSubTypeRgb32) return PreviewPixelFormat.Rgb32;
+        if (subType == MediaSubTypeNv12) return PreviewPixelFormat.Nv12;
+        if (subType == MediaSubTypeYuy2) return PreviewPixelFormat.Yuy2;
+        if (subType == MediaSubTypeI420 || subType == MediaSubTypeIyuv) return PreviewPixelFormat.I420;
+        return PreviewPixelFormat.Unsupported;
+    }
+
+    private static int GetMinSourceBytes(PreviewPixelFormat format, int width, int height) => format switch
+    {
+        PreviewPixelFormat.Rgb24 => ((width * 3 + 3) & ~3) * height,
+        PreviewPixelFormat.Rgb32 => width * 4 * height,
+        PreviewPixelFormat.Nv12 => width * height * 3 / 2,
+        PreviewPixelFormat.Yuy2 => width * 2 * height,
+        PreviewPixelFormat.I420 => width * height * 3 / 2,
+        _ => 0
+    };
+
+    private static void ConvertToTopDownBgr24(
+        PreviewPixelFormat format,
+        byte[] src,
+        int srcLen,
+        byte[] dst,
+        int width,
+        int height,
+        int dstStride,
+        bool bottomUp)
+    {
+        switch (format)
+        {
+            case PreviewPixelFormat.Rgb24:
+            {
+                int srcStride = (width * 3 + 3) & ~3;
+                for (int y = 0; y < height; y++)
+                {
+                    int srcY = bottomUp ? (height - 1 - y) : y;
+                    Buffer.BlockCopy(src, srcY * srcStride, dst, y * dstStride, Math.Min(srcStride, dstStride));
+                }
+                break;
+            }
+            case PreviewPixelFormat.Rgb32:
+            {
+                int srcStride = width * 4;
+                for (int y = 0; y < height; y++)
+                {
+                    int srcY = bottomUp ? (height - 1 - y) : y;
+                    int sRow = srcY * srcStride;
+                    int dRow = y * dstStride;
+                    for (int x = 0; x < width; x++)
+                    {
+                        int s = sRow + x * 4;
+                        int d = dRow + x * 3;
+                        dst[d] = src[s];
+                        dst[d + 1] = src[s + 1];
+                        dst[d + 2] = src[s + 2];
+                    }
+                }
+                break;
+            }
+            case PreviewPixelFormat.Nv12:
+            {
+                int uvOffset = width * height;
+                int safeW = width & ~1;
+                int safeH = height & ~1;
+                for (int y = 0; y < safeH; y++)
+                {
+                    int yRow = y * width;
+                    int uvRow = uvOffset + (y >> 1) * width;
+                    int dRow = y * dstStride;
+                    for (int x = 0; x < safeW; x++)
+                    {
+                        int uvIdx = uvRow + (x & ~1);
+                        WriteYuvPixelToBgr(
+                            src[yRow + x],
+                            src[uvIdx],
+                            src[uvIdx + 1],
+                            dst,
+                            dRow + x * 3);
+                    }
+                }
+                break;
+            }
+            case PreviewPixelFormat.Yuy2:
+            {
+                int srcStride = width * 2;
+                for (int y = 0; y < height; y++)
+                {
+                    int sRow = y * srcStride;
+                    int dRow = y * dstStride;
+                    for (int x = 0; x + 1 < width; x += 2)
+                    {
+                        int s = sRow + x * 2;
+                        byte y0 = src[s];
+                        byte u = src[s + 1];
+                        byte y1 = src[s + 2];
+                        byte v = src[s + 3];
+                        WriteYuvPixelToBgr(y0, u, v, dst, dRow + x * 3);
+                        WriteYuvPixelToBgr(y1, u, v, dst, dRow + (x + 1) * 3);
+                    }
+                }
+                break;
+            }
+            case PreviewPixelFormat.I420:
+            {
+                int yPlaneSize = width * height;
+                int halfW = width >> 1;
+                int uvPlaneSize = halfW * (height >> 1);
+                int uOffset = yPlaneSize;
+                int vOffset = yPlaneSize + uvPlaneSize;
+                int safeW = width & ~1;
+                int safeH = height & ~1;
+                if (srcLen < vOffset + uvPlaneSize)
+                {
+                    return;
+                }
+                for (int y = 0; y < safeH; y++)
+                {
+                    int yRow = y * width;
+                    int uvRow = (y >> 1) * halfW;
+                    int dRow = y * dstStride;
+                    for (int x = 0; x < safeW; x++)
+                    {
+                        int uvIdx = uvRow + (x >> 1);
+                        WriteYuvPixelToBgr(
+                            src[yRow + x],
+                            src[uOffset + uvIdx],
+                            src[vOffset + uvIdx],
+                            dst,
+                            dRow + x * 3);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    private static void WriteYuvPixelToBgr(byte yVal, byte uVal, byte vVal, byte[] dst, int dstOffset)
+    {
+        int c = yVal - 16;
+        int d = uVal - 128;
+        int e = vVal - 128;
+        int r = (298 * c + 409 * e + 128) >> 8;
+        int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+        int b = (298 * c + 516 * d + 128) >> 8;
+        dst[dstOffset] = (byte)(b < 0 ? 0 : (b > 255 ? 255 : b));
+        dst[dstOffset + 1] = (byte)(g < 0 ? 0 : (g > 255 ? 255 : g));
+        dst[dstOffset + 2] = (byte)(r < 0 ? 0 : (r > 255 ? 255 : r));
     }
 
     private static void WaitInterval(CancellationToken ct)

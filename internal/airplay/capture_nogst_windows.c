@@ -304,9 +304,10 @@ static void dt_win_nv12_fill_black(BYTE *nv12, int w, int h) {
 static HRESULT dt_win_camera_open(DTWinVideo *video, const char *camera_id) {
     if (strncmp(camera_id, "dshow:", 6) == 0) {
         int32_t ds_status = S_OK;
+        int ds_fmt = DT_DS_FMT_RGB24;
         video->cam_is_dshow = TRUE;
         video->cam_dshow = dt_win_dshow_camera_open(camera_id + 6, video->width, video->height,
-            &video->cam_w, &video->cam_h, &video->cam_bottom_up, &ds_status);
+            &video->cam_w, &video->cam_h, &video->cam_bottom_up, &ds_fmt, &ds_status);
         if (!video->cam_dshow) {
             return FAILED((HRESULT)ds_status) ? (HRESULT)ds_status : E_FAIL;
         }
@@ -621,10 +622,10 @@ static void dt_win_nv12_scale(DTWinVideo *video, const BYTE *src, int pitch) {
     }
 }
 
-static void dt_win_bgr24_to_nv12_scale(DTWinVideo *video, const BYTE *src, int sw, int sh, int bottom_up) {
+static void dt_win_bgr_to_nv12_scale(DTWinVideo *video, const BYTE *src, int sw, int sh, int bottom_up, int bpp) {
     int w = video->width, h = video->height;
     if (sw < 2 || sh < 2 || w < 2 || h < 2) return;
-    int src_stride = (sw * 3 + 3) & ~3;
+    int src_stride = (sw * bpp + 3) & ~3;
     BYTE *dst_y = video->cam_nv12;
     BYTE *dst_uv = video->cam_nv12 + (size_t)w * (size_t)h;
 
@@ -657,10 +658,10 @@ static void dt_win_bgr24_to_nv12_scale(DTWinVideo *video, const BYTE *src, int s
             if (sx0 >= sw) sx0 = sw - 1;
             if (sx1 >= sw) sx1 = sw - 1;
 
-            const BYTE *p00 = srow0 + sx0 * 3;
-            const BYTE *p01 = srow0 + sx1 * 3;
-            const BYTE *p10 = srow1 + sx0 * 3;
-            const BYTE *p11 = srow1 + sx1 * 3;
+            const BYTE *p00 = srow0 + sx0 * bpp;
+            const BYTE *p01 = srow0 + sx1 * bpp;
+            const BYTE *p10 = srow1 + sx0 * bpp;
+            const BYTE *p11 = srow1 + sx1 * bpp;
 
             dy0[x] = (BYTE)(16 + ((66 * p00[2] + 129 * p00[1] + 25 * p00[0] + 128) >> 8));
             dy0[x + 1] = (BYTE)(16 + ((66 * p01[2] + 129 * p01[1] + 25 * p01[0] + 128) >> 8));
@@ -676,23 +677,147 @@ static void dt_win_bgr24_to_nv12_scale(DTWinVideo *video, const BYTE *src, int s
     }
 }
 
+static void dt_win_yuy2_to_nv12_scale(DTWinVideo *video, const BYTE *src, int sw, int sh) {
+    int w = video->width, h = video->height;
+    if (sw < 2 || sh < 2 || w < 2 || h < 2) return;
+    int src_stride = sw * 2;
+    BYTE *dst_y = video->cam_nv12;
+    BYTE *dst_uv = video->cam_nv12 + (size_t)w * (size_t)h;
+
+    int dw = w, dh = h;
+    if ((int64_t)dw * sh > (int64_t)dh * sw) dw = (int)((int64_t)dh * sw / sh);
+    else dh = (int)((int64_t)dw * sh / sw);
+    dw &= ~1;
+    dh &= ~1;
+    if (dw < 2) dw = 2;
+    if (dh < 2) dh = 2;
+    int dx = ((w - dw) / 2) & ~1;
+    int dy = ((h - dh) / 2) & ~1;
+
+    for (int y = 0; y < dh; y += 2) {
+        int sy0 = y * sh / dh;
+        int sy1 = (y + 1) * sh / dh;
+        if (sy0 >= sh) sy0 = sh - 1;
+        if (sy1 >= sh) sy1 = sh - 1;
+        const BYTE *srow0 = src + (size_t)sy0 * (size_t)src_stride;
+        const BYTE *srow1 = src + (size_t)sy1 * (size_t)src_stride;
+        BYTE *dy0 = dst_y + (size_t)(dy + y) * (size_t)w + (size_t)dx;
+        BYTE *dy1 = dst_y + (size_t)(dy + y + 1) * (size_t)w + (size_t)dx;
+        BYTE *duv = dst_uv + (size_t)((dy + y) / 2) * (size_t)w + (size_t)dx;
+
+        for (int x = 0; x < dw; x += 2) {
+            int sx0 = x * sw / dw;
+            int sx1 = (x + 1) * sw / dw;
+            if (sx0 >= sw) sx0 = sw - 1;
+            if (sx1 >= sw) sx1 = sw - 1;
+            int pair0 = (sx0 & ~1) * 2;
+            int pair1 = (sx1 & ~1) * 2;
+
+            dy0[x] = srow0[pair0 + (sx0 & 1) * 2];
+            dy0[x + 1] = srow0[pair1 + (sx1 & 1) * 2];
+            dy1[x] = srow1[pair0 + (sx0 & 1) * 2];
+            dy1[x + 1] = srow1[pair1 + (sx1 & 1) * 2];
+            duv[x] = srow0[pair0 + 1];
+            duv[x + 1] = srow0[pair0 + 3];
+        }
+    }
+}
+
+static void dt_win_i420_to_nv12_scale(DTWinVideo *video, const BYTE *src, int sw, int sh) {
+    int w = video->width, h = video->height;
+    if (sw < 2 || sh < 2 || w < 2 || h < 2) return;
+    int half_sw = sw / 2;
+    int half_sh = sh / 2;
+    const BYTE *src_y = src;
+    const BYTE *src_u = src + (size_t)sw * (size_t)sh;
+    const BYTE *src_v = src_u + (size_t)half_sw * (size_t)half_sh;
+    BYTE *dst_y = video->cam_nv12;
+    BYTE *dst_uv = video->cam_nv12 + (size_t)w * (size_t)h;
+
+    int dw = w, dh = h;
+    if ((int64_t)dw * sh > (int64_t)dh * sw) dw = (int)((int64_t)dh * sw / sh);
+    else dh = (int)((int64_t)dw * sh / sw);
+    dw &= ~1;
+    dh &= ~1;
+    if (dw < 2) dw = 2;
+    if (dh < 2) dh = 2;
+    int dx = ((w - dw) / 2) & ~1;
+    int dy = ((h - dh) / 2) & ~1;
+
+    for (int y = 0; y < dh; y++) {
+        int sy = y * sh / dh;
+        const BYTE *srow = src_y + (size_t)sy * (size_t)sw;
+        BYTE *drow = dst_y + (size_t)(dy + y) * (size_t)w + (size_t)dx;
+        if (dw == sw) {
+            memcpy(drow, srow, (size_t)dw);
+        } else {
+            for (int x = 0; x < dw; x++) {
+                drow[x] = srow[x * sw / dw];
+            }
+        }
+    }
+
+    int half_dh = dh / 2;
+    int half_dw = dw / 2;
+    for (int y = 0; y < half_dh; y++) {
+        int sy = y * half_sh / half_dh;
+        const BYTE *urow = src_u + (size_t)sy * (size_t)half_sw;
+        const BYTE *vrow = src_v + (size_t)sy * (size_t)half_sw;
+        BYTE *drow = dst_uv + (size_t)(dy / 2 + y) * (size_t)w + (size_t)dx;
+        for (int x = 0; x < half_dw; x++) {
+            int sx = x * half_sw / half_dw;
+            drow[x * 2] = urow[sx];
+            drow[x * 2 + 1] = vrow[sx];
+        }
+    }
+}
+
+static int dt_win_dshow_min_bytes(int fmt, int bw, int bh) {
+    switch (fmt) {
+        case DT_DS_FMT_RGB24: return ((bw * 3 + 3) & ~3) * bh;
+        case DT_DS_FMT_RGB32: return bw * 4 * bh;
+        case DT_DS_FMT_NV12:  return bw * bh * 3 / 2;
+        case DT_DS_FMT_YUY2:  return bw * 2 * bh;
+        case DT_DS_FMT_I420:  return bw * bh * 3 / 2;
+        default: return 0;
+    }
+}
+
 static HRESULT dt_win_dshow_camera_frame(DTWinVideo *video, BYTE *dst_nv12) {
     int attempts = video->cam_have_frame ? 1 : 100;
     for (int i = 0; i < attempts; i++) {
         uint8_t *buf = NULL;
-        int size = 0, bw = 0, bh = 0, bottom_up = 1;
-        HRESULT hr = dt_win_dshow_camera_read_bgr24(video->cam_dshow, &buf, &size, &bw, &bh, &bottom_up);
+        int size = 0, bw = 0, bh = 0, bottom_up = 1, fmt = DT_DS_FMT_RGB24;
+        HRESULT hr = dt_win_dshow_camera_read_frame(video->cam_dshow, &buf, &size, &bw, &bh, &bottom_up, &fmt);
         if (FAILED(hr)) return hr;
         if (hr == S_OK && buf && bw >= 2 && bh >= 2) {
-            int needed = ((bw * 3 + 3) & ~3) * bh;
-            if (size >= needed) {
+            int needed = dt_win_dshow_min_bytes(fmt, bw, bh);
+            if (needed > 0 && size >= needed) {
                 if (bw != video->cam_w || bh != video->cam_h) {
                     video->cam_w = bw;
                     video->cam_h = bh;
                     video->cam_bottom_up = bottom_up;
                     dt_win_nv12_fill_black(video->cam_nv12, video->width, video->height);
                 }
-                dt_win_bgr24_to_nv12_scale(video, buf, bw, bh, bottom_up);
+                switch (fmt) {
+                    case DT_DS_FMT_NV12:
+                        dt_win_nv12_scale(video, buf, bw);
+                        break;
+                    case DT_DS_FMT_RGB24:
+                        dt_win_bgr_to_nv12_scale(video, buf, bw, bh, bottom_up, 3);
+                        break;
+                    case DT_DS_FMT_RGB32:
+                        dt_win_bgr_to_nv12_scale(video, buf, bw, bh, bottom_up, 4);
+                        break;
+                    case DT_DS_FMT_YUY2:
+                        dt_win_yuy2_to_nv12_scale(video, buf, bw, bh);
+                        break;
+                    case DT_DS_FMT_I420:
+                        dt_win_i420_to_nv12_scale(video, buf, bw, bh);
+                        break;
+                    default:
+                        return E_FAIL;
+                }
                 video->cam_have_frame = TRUE;
                 memcpy(dst_nv12, video->cam_nv12, (size_t)(video->width * video->height * 3 / 2));
                 return S_OK;
