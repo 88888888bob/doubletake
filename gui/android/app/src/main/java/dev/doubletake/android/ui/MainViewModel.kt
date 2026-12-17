@@ -7,11 +7,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.doubletake.android.bridge.CredentialPrompt
 import dev.doubletake.android.bridge.GoCoreBridge
+import dev.doubletake.android.capture.CameraCatalog
+import dev.doubletake.android.data.PersistedSettings
+import dev.doubletake.android.data.SettingsStore
 import dev.doubletake.android.discovery.NsdAirPlayDiscovery
 import dev.doubletake.android.model.AirPlayReceiver
+import dev.doubletake.android.model.AudioSourceMode
+import dev.doubletake.android.model.CameraDeviceOption
+import dev.doubletake.android.model.DEFAULT_VOLUME_PERCENT
+import dev.doubletake.android.model.MUTE_VOLUME_DB
 import dev.doubletake.android.model.MirrorOptions
 import dev.doubletake.android.model.MirrorState
 import dev.doubletake.android.model.StreamStats
+import dev.doubletake.android.model.VideoSourceMode
+import dev.doubletake.android.model.volumePercentToDb
 import dev.doubletake.android.service.MirrorForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,27 +30,44 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class ReceiverListItem(
+    val receiver: AirPlayReceiver,
+    val displayName: String,
+    val alias: String,
+    val isFavorite: Boolean,
+)
+
 data class MainUiState(
     val receivers: List<AirPlayReceiver> = emptyList(),
+    val filteredReceivers: List<ReceiverListItem> = emptyList(),
     val selectedReceiver: AirPlayReceiver? = null,
+    val activeTargetName: String = "",
     val manualHost: String = "",
     val manualPort: String = "7000",
+    val deviceSearchQuery: String = "",
+    val favoriteKeys: Set<String> = emptySet(),
+    val deviceAliases: Map<String, String> = emptyMap(),
+    val cameras: List<CameraDeviceOption> = emptyList(),
     val options: MirrorOptions = MirrorOptions(),
-    val volumeDb: Float = -12f,
+    val volumePercent: Int = DEFAULT_VOLUME_PERCENT,
+    val isMuted: Boolean = false,
     val isScanning: Boolean = false,
-    val showLogs: Boolean = false,
     val mirrorState: MirrorState = MirrorState.IDLE,
-    val statusDetail: String = "Ready",
+    val statusDetail: String = "就绪",
     val stats: StreamStats? = null,
     val credentialPrompt: CredentialPrompt? = null,
+    val renamingReceiver: ReceiverListItem? = null,
     val logs: List<String> = emptyList(),
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val settingsStore = SettingsStore(application)
     private val discovery = NsdAirPlayDiscovery(application)
     private var scanJob: Job? = null
+    private var nsdReceivers: List<AirPlayReceiver> = emptyList()
+    private var goReceivers: List<AirPlayReceiver> = emptyList()
 
-    private val _uiState = MutableStateFlow(MainUiState())
+    private val _uiState = MutableStateFlow(loadInitialState(application))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var pendingTarget: AirPlayReceiver? = null
@@ -50,7 +76,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         GoCoreBridge.ensureInitialized(application)
         viewModelScope.launch {
             GoCoreBridge.state.collect { st ->
-                _uiState.update { it.copy(mirrorState = st) }
+                _uiState.update { state ->
+                    val targetName = if (st == MirrorState.IDLE) "" else state.activeTargetName
+                    state.copy(mirrorState = st, activeTargetName = targetName)
+                }
             }
         }
         viewModelScope.launch {
@@ -76,35 +105,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         startDiscovery()
     }
 
+    private fun loadInitialState(app: Application): MainUiState {
+        val persisted = settingsStore.load()
+        val cameras = CameraCatalog.listCameras(app)
+        val initialCameraId = persisted.options.cameraId
+            .takeIf { id -> cameras.any { it.id == id } }
+            ?: cameras.firstOrNull()?.id.orEmpty()
+        val options = persisted.options.copy(cameraId = initialCameraId)
+        return MainUiState(
+            cameras = cameras,
+            options = options,
+            volumePercent = persisted.volumePercent,
+            isMuted = persisted.isMuted,
+            favoriteKeys = persisted.favoriteKeys,
+            deviceAliases = persisted.deviceAliases,
+            manualHost = persisted.manualHost,
+            manualPort = persisted.manualPort,
+        )
+    }
+
     fun startDiscovery() {
         scanJob?.cancel()
         _uiState.update { it.copy(isScanning = true) }
         scanJob = viewModelScope.launch {
             launch {
                 discovery.observeReceivers().collect { list ->
-                    _uiState.update { state ->
-                        val selected = state.selectedReceiver?.let { cur ->
-                            list.firstOrNull { it.stableKey == cur.stableKey } ?: cur
-                        } ?: list.firstOrNull()
-                        state.copy(receivers = list, selectedReceiver = selected)
-                    }
+                    nsdReceivers = list
+                    mergeAndPublishReceivers()
                 }
             }
             launch(Dispatchers.IO) {
                 runCatching {
                     val goDevices = GoCoreBridge.discoverDevices(getApplication(), 2500)
-                    if (goDevices.isNotEmpty()) {
-                        _uiState.update { state ->
-                            val merged = (state.receivers + goDevices).distinctBy { it.stableKey }
-                            state.copy(
-                                receivers = merged,
-                                selectedReceiver = state.selectedReceiver ?: merged.firstOrNull(),
-                            )
-                        }
-                    }
+                    goReceivers = goDevices
+                    mergeAndPublishReceivers()
+                }.onFailure { err ->
+                    GoCoreBridge.appendLog("[ANDROID] Go mDNS discovery warning: ${err.message}")
                 }
+                _uiState.update { it.copy(isScanning = false) }
             }
         }
+    }
+
+    private fun mergeAndPublishReceivers() {
+        val merged = (nsdReceivers + goReceivers).distinctBy { it.stableKey }
+        updateReceivers { merged }
     }
 
     fun stopDiscovery() {
@@ -113,24 +158,168 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(isScanning = false) }
     }
 
+    fun refreshCameras() {
+        val cameras = CameraCatalog.listCameras(getApplication())
+        _uiState.update { state ->
+            val currentId = state.options.cameraId
+            val nextId = currentId.takeIf { id -> cameras.any { it.id == id } }
+                ?: cameras.firstOrNull()?.id.orEmpty()
+            val nextState = state.copy(
+                cameras = cameras,
+                options = state.options.copy(cameraId = nextId),
+            )
+            persist(nextState)
+            nextState
+        }
+        GoCoreBridge.appendLog("[ANDROID] 刷新摄像头列表: 共检测到 ${cameras.size} 个可用摄像头")
+    }
+
     fun selectReceiver(receiver: AirPlayReceiver) {
         _uiState.update { it.copy(selectedReceiver = receiver) }
     }
 
     fun updateManualHost(host: String) {
-        _uiState.update { it.copy(manualHost = host) }
+        _uiState.update { state ->
+            val next = state.copy(manualHost = host)
+            persist(next)
+            next
+        }
     }
 
     fun updateManualPort(port: String) {
-        _uiState.update { it.copy(manualPort = port) }
+        _uiState.update { state ->
+            val next = state.copy(manualPort = port)
+            persist(next)
+            next
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { state ->
+            rebuildFilteredList(state.copy(deviceSearchQuery = query))
+        }
+    }
+
+    fun toggleFavorite(receiver: AirPlayReceiver) {
+        _uiState.update { state ->
+            val key = receiver.stableKey
+            val nextFavs = state.favoriteKeys.toMutableSet().apply {
+                if (!add(key)) remove(key)
+            }
+            val next = rebuildFilteredList(state.copy(favoriteKeys = nextFavs))
+            persist(next)
+            next
+        }
+    }
+
+    fun openRenameDialog(item: ReceiverListItem) {
+        _uiState.update { it.copy(renamingReceiver = item) }
+    }
+
+    fun dismissRenameDialog() {
+        _uiState.update { it.copy(renamingReceiver = null) }
+    }
+
+    fun confirmRenameDevice(receiver: AirPlayReceiver, newAlias: String) {
+        val trimmed = newAlias.trim()
+        _uiState.update { state ->
+            val nextAliases = state.deviceAliases.toMutableMap().apply {
+                if (trimmed.isEmpty()) remove(receiver.stableKey) else put(receiver.stableKey, trimmed)
+            }
+            val next = rebuildFilteredList(
+                state.copy(
+                    deviceAliases = nextAliases,
+                    renamingReceiver = null,
+                )
+            )
+            persist(next)
+            next
+        }
+    }
+
+    fun updateVideoSourceMode(mode: VideoSourceMode) {
+        _uiState.update { state ->
+            val adjustedAudio = if (mode == VideoSourceMode.CAMERA && state.options.audioSourceMode == AudioSourceMode.SYSTEM) {
+                AudioSourceMode.MICROPHONE
+            } else {
+                state.options.audioSourceMode
+            }
+            val camId = if (mode == VideoSourceMode.CAMERA && state.options.cameraId.isBlank()) {
+                state.cameras.firstOrNull()?.id.orEmpty()
+            } else {
+                state.options.cameraId
+            }
+            val next = state.copy(
+                options = state.options.copy(
+                    videoSourceMode = mode,
+                    audioSourceMode = adjustedAudio,
+                    cameraId = camId,
+                ),
+            )
+            persist(next)
+            next
+        }
+    }
+
+    fun updateCameraId(cameraId: String) {
+        _uiState.update { state ->
+            val next = state.copy(options = state.options.copy(cameraId = cameraId))
+            persist(next)
+            next
+        }
+        val state = _uiState.value
+        if (state.mirrorState != MirrorState.IDLE &&
+            state.mirrorState != MirrorState.ERROR &&
+            state.options.videoSourceMode == VideoSourceMode.CAMERA &&
+            MirrorForegroundService.isRunning
+        ) {
+            val app = getApplication<Application>()
+            app.startService(MirrorForegroundService.createSwitchCameraIntent(app, cameraId))
+        }
+    }
+
+    fun switchToNextCamera() {
+        val state = _uiState.value
+        val cams = state.cameras
+        if (cams.size < 2) return
+        val currentIdx = cams.indexOfFirst { it.id == state.options.cameraId }.coerceAtLeast(0)
+        val nextCam = cams[(currentIdx + 1) % cams.size]
+        updateCameraId(nextCam.id)
+    }
+
+    fun updateAudioSourceMode(mode: AudioSourceMode) {
+        _uiState.update { state ->
+            val resolved = if (state.options.videoSourceMode == VideoSourceMode.CAMERA && mode == AudioSourceMode.SYSTEM) {
+                AudioSourceMode.MICROPHONE
+            } else {
+                mode
+            }
+            val next = state.copy(options = state.options.copy(audioSourceMode = resolved))
+            persist(next)
+            next
+        }
     }
 
     fun updateOptions(transform: (MirrorOptions) -> MirrorOptions) {
-        _uiState.update { it.copy(options = transform(it.options)) }
+        _uiState.update { state ->
+            val next = state.copy(options = transform(state.options))
+            persist(next)
+            next
+        }
     }
 
-    fun toggleLogs() {
-        _uiState.update { it.copy(showLogs = !it.showLogs) }
+    fun resetSettings() {
+        _uiState.update { state ->
+            val defaultCamId = state.cameras.firstOrNull()?.id.orEmpty()
+            val next = state.copy(
+                options = MirrorOptions(cameraId = defaultCamId),
+                volumePercent = DEFAULT_VOLUME_PERCENT,
+                isMuted = false,
+            )
+            persist(next)
+            next
+        }
+        GoCoreBridge.appendLog("[ANDROID] 已恢复默认投屏设置")
     }
 
     fun resolveTargetReceiver(): AirPlayReceiver? {
@@ -146,16 +335,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return target
     }
 
+    fun displayNameFor(receiver: AirPlayReceiver): String {
+        val alias = _uiState.value.deviceAliases[receiver.stableKey]
+        return alias?.takeIf { it.isNotBlank() } ?: receiver.name.ifBlank { receiver.host }
+    }
+
     fun onMediaProjectionResult(resultCode: Int, data: Intent) {
         val target = pendingTarget ?: resolveTargetReceiver() ?: return
         val state = _uiState.value
-        val intent = MirrorForegroundService.createStartIntent(
+        val initialDb = if (state.isMuted) MUTE_VOLUME_DB else volumePercentToDb(state.volumePercent)
+        _uiState.update { it.copy(activeTargetName = displayNameFor(target)) }
+        val intent = MirrorForegroundService.createStartScreenIntent(
             context = getApplication(),
             resultCode = resultCode,
             resultData = data,
             receiver = target,
             options = state.options,
-            volumeDb = state.volumeDb.toDouble(),
+            volumeDb = initialDb,
+        )
+        ContextCompat.startForegroundService(getApplication(), intent)
+    }
+
+    fun startCameraMirroring() {
+        val target = pendingTarget ?: resolveTargetReceiver() ?: return
+        val state = _uiState.value
+        val initialDb = if (state.isMuted) MUTE_VOLUME_DB else volumePercentToDb(state.volumePercent)
+        _uiState.update { it.copy(activeTargetName = displayNameFor(target)) }
+        val intent = MirrorForegroundService.createStartCameraIntent(
+            context = getApplication(),
+            receiver = target,
+            options = state.options,
+            volumeDb = initialDb,
         )
         ContextCompat.startForegroundService(getApplication(), intent)
     }
@@ -167,18 +377,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun reopenCredentialPrompt() {
+        GoCoreBridge.reopenCredentialPrompt()
+    }
+
     fun cancelCredentialPrompt() {
         stopMirroring()
     }
 
-    fun setVolumeDb(db: Float) {
-        _uiState.update { it.copy(volumeDb = db) }
-        if (_uiState.value.mirrorState == MirrorState.STREAMING) {
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching { GoCoreBridge.setVolumeDB(db.toDouble()) }
-            }
+    fun setVolumePercent(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        _uiState.update { state ->
+            val next = state.copy(volumePercent = clamped, isMuted = clamped == 0)
+            persist(next)
+            next
+        }
+        applyCurrentVolumeIfStreaming()
+    }
+
+    fun mute() {
+        _uiState.update { state ->
+            val next = state.copy(isMuted = true)
+            persist(next)
+            next
+        }
+        applyCurrentVolumeIfStreaming()
+    }
+
+    fun unmute() {
+        _uiState.update { state ->
+            val nextPercent = if (state.volumePercent <= 0) 50 else state.volumePercent
+            val next = state.copy(isMuted = false, volumePercent = nextPercent)
+            persist(next)
+            next
+        }
+        applyCurrentVolumeIfStreaming()
+    }
+
+    private fun applyCurrentVolumeIfStreaming() {
+        val state = _uiState.value
+        if (state.mirrorState != MirrorState.STREAMING) return
+        val db = if (state.isMuted) MUTE_VOLUME_DB else volumePercentToDb(state.volumePercent)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { GoCoreBridge.setVolumeDB(db) }
+                .onFailure { GoCoreBridge.appendLog("[ANDROID] volume update failed: ${it.message}") }
         }
     }
+
+    fun clearLogs() {
+        GoCoreBridge.clearLogs()
+    }
+
+    fun exportLogsText(): String = _uiState.value.logs.joinToString(separator = "\n")
 
     fun stopMirroring() {
         val app = getApplication<Application>()
@@ -188,6 +438,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             GoCoreBridge.stop()
         }
+    }
+
+    private fun updateReceivers(transform: (List<AirPlayReceiver>) -> List<AirPlayReceiver>) {
+        _uiState.update { state ->
+            val updated = transform(state.receivers)
+            val selected = state.selectedReceiver?.let { cur ->
+                updated.firstOrNull { it.stableKey == cur.stableKey } ?: cur
+            } ?: updated.firstOrNull()
+            rebuildFilteredList(state.copy(receivers = updated, selectedReceiver = selected))
+        }
+    }
+
+    private fun rebuildFilteredList(state: MainUiState): MainUiState {
+        val query = state.deviceSearchQuery.trim()
+        val items = state.receivers.map { dev ->
+            val alias = state.deviceAliases[dev.stableKey].orEmpty()
+            val displayName = alias.ifBlank { dev.name.ifBlank { dev.host } }
+            val isFav = state.favoriteKeys.contains(dev.stableKey)
+            ReceiverListItem(
+                receiver = dev,
+                displayName = displayName,
+                alias = alias,
+                isFavorite = isFav,
+            )
+        }.filter { item ->
+            if (query.isEmpty()) {
+                true
+            } else {
+                item.displayName.contains(query, ignoreCase = true) ||
+                    item.receiver.name.contains(query, ignoreCase = true) ||
+                    item.receiver.host.contains(query, ignoreCase = true) ||
+                    item.receiver.model.contains(query, ignoreCase = true)
+            }
+        }.sortedWith(
+            compareByDescending<ReceiverListItem> { it.isFavorite }
+                .thenBy { it.displayName.lowercase() }
+        )
+        return state.copy(filteredReceivers = items)
+    }
+
+    private fun persist(state: MainUiState) {
+        settingsStore.save(
+            PersistedSettings(
+                options = state.options,
+                volumePercent = state.volumePercent,
+                isMuted = state.isMuted,
+                favoriteKeys = state.favoriteKeys,
+                deviceAliases = state.deviceAliases,
+                manualHost = state.manualHost,
+                manualPort = state.manualPort,
+            )
+        )
     }
 
     override fun onCleared() {

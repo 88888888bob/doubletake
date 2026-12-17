@@ -31,7 +31,7 @@ data class EncoderControlCommand(
 
 object GoCoreBridge {
     private const val TAG = "DoubletakeGoBridge"
-    private const val MAX_LOGS = 200
+    private const val MAX_LOGS = 500
 
     private val lock = Any()
     @Volatile
@@ -59,6 +59,8 @@ object GoCoreBridge {
     val encoderControlEvents: SharedFlow<EncoderControlCommand> = _encoderControlEvents.asSharedFlow()
 
     private var promptSeq = 0L
+    @Volatile
+    private var lastCredentialKind = "pin"
 
     fun ensureInitialized(context: Context): Engine {
         engine?.let { return it }
@@ -84,6 +86,7 @@ object GoCoreBridge {
 
                 override fun onCredentialRequired(kind: String) {
                     Log.i(TAG, "credential required: $kind")
+                    lastCredentialKind = kind
                     promptSeq += 1
                     _credentialPrompt.value = CredentialPrompt(kind = kind, sequence = promptSeq)
                 }
@@ -137,6 +140,17 @@ object GoCoreBridge {
         _logs.update { current ->
             val next = if (current.size >= MAX_LOGS) current.drop(current.size - MAX_LOGS + 1) else current
             next + line
+        }
+    }
+
+    fun clearLogs() {
+        _logs.value = emptyList()
+    }
+
+    fun reopenCredentialPrompt() {
+        if (_state.value == MirrorState.PIN_REQUIRED) {
+            promptSeq += 1
+            _credentialPrompt.value = CredentialPrompt(kind = lastCredentialKind, sequence = promptSeq)
         }
     }
 
