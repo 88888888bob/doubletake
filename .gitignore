@@ -5,3 +5,8 @@
 /doubletake-ctl
 /doubletake-manpages.tar.gz
 /SHA256SUMS
+/gui/android/.gradle
+/gui/android/build
+/gui/android/app/build
+/gui/android/app/libs/*.aar
+/gui/android/local.properties

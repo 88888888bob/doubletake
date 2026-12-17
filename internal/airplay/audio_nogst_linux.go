@@ -1,4 +1,4 @@
-//go:build no_gstreamer
+//go:build linux && !android && no_gstreamer
 
 package airplay
 
