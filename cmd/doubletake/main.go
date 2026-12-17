@@ -136,7 +136,8 @@ func main() {
 	videoCodec := flag.String("video-codec", "auto", "Screen codec: auto, h264, or hevc (auto selects the highest usable receiver mode)")
 	testMode := flag.Bool("test", false, "Use synthetic video instead of screen capture for debugging")
 	videoSource := flag.String("video-source", "", "Play media from a file, HTTP(S) URL, or - for stdin (requires a GStreamer build)")
-	audioSource := flag.String("audio-source", string(airplay.DefaultAudioSource), "Desktop audio source: monitor (copy default output) or output (selectable doubletake output)")
+	audioSource := flag.String("audio-source", string(airplay.DefaultAudioSource), "Audio source: monitor (copy default output), output (selectable doubletake output), or mic (Windows native microphone)")
+	mic := flag.String("mic", "", "Target microphone to capture (Windows native, implies -audio-source mic): default, 1-based index, ID, or name")
 	noAudio := flag.Bool("no-audio", false, "Disable audio streaming")
 	noVideo := flag.Bool("no-video", false, "Stream audio only to a receiver with a supported audio endpoint")
 	portRange := flag.String("port-range", "", "Local UDP port range for receiver timing/audio (e.g. \"60000-60010\"); empty = OS ephemeral. Needs at least 3 ports.")
@@ -146,22 +147,43 @@ func main() {
 	x11WindowID := flag.String("x11-window-id", "", "X11 window id to capture, decimal or 0xhex")
 	x11WindowName := flag.String("x11-window-name", "", "X11 window name to capture; prefer -x11-window-id")
 	display := flag.String("display", "", "Target display to capture: primary, secondary, 1-based index, ID, or name")
+	camera := flag.String("camera", "", "Target camera to capture (Windows native): default, 1-based index, ID, or name")
 	listDisplays := flag.Bool("list-displays", false, "List active local displays and exit")
+	listCameras := flag.Bool("list-cameras", false, "List active local cameras and exit")
+	listMics := flag.Bool("list-mics", false, "List active local microphones and exit")
 	listDevices := flag.Bool("list-devices", false, "Discover AirPlay receivers on the network and exit")
 	discoverTimeout := flag.Duration("discover-timeout", 3*time.Second, "Discovery scan duration for -list-devices")
-	jsonOutput := flag.Bool("json", false, "Output machine-readable JSON for -list-displays or -list-devices")
+	jsonOutput := flag.Bool("json", false, "Output machine-readable JSON for -list-displays, -list-cameras, -list-mics, or -list-devices")
 	noCursor := flag.Bool("no-cursor", false, "Don't show the mouse cursor in the captured video")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("doubletake %s\n", version.String())
 		return
 	}
-	if *listDisplays && *listDevices {
-		log.Fatal("-list-displays and -list-devices cannot be used together")
+	listModes := 0
+	for _, enabled := range []bool{*listDisplays, *listCameras, *listMics, *listDevices} {
+		if enabled {
+			listModes++
+		}
+	}
+	if listModes > 1 {
+		log.Fatal("-list-displays, -list-cameras, -list-mics, and -list-devices cannot be used together")
 	}
 	if *listDisplays {
 		if err := runListDisplays(*jsonOutput); err != nil {
 			log.Fatalf("list displays: %v", err)
+		}
+		return
+	}
+	if *listCameras {
+		if err := runListCameras(*jsonOutput); err != nil {
+			log.Fatalf("list cameras: %v", err)
+		}
+		return
+	}
+	if *listMics {
+		if err := runListMics(*jsonOutput); err != nil {
+			log.Fatalf("list microphones: %v", err)
 		}
 		return
 	}
@@ -173,6 +195,35 @@ func main() {
 	}
 	if *noVideo && *noAudio {
 		log.Fatal("-no-video and -no-audio cannot be used together")
+	}
+	if *camera != "" {
+		if *daemonize {
+			log.Fatal("-camera is not supported with -daemonize")
+		}
+		if *noVideo || *testMode || *videoSource != "" || *display != "" || *x11WindowID != "" || *x11WindowName != "" {
+			log.Fatal("-camera cannot be combined with -no-video, -test, -video-source, -display, or an X11 window selector")
+		}
+	}
+	if *mic != "" {
+		if *noAudio {
+			log.Fatal("-mic cannot be combined with -no-audio")
+		}
+		if *daemonize {
+			log.Fatal("-mic is not supported with -daemonize")
+		}
+		audioSourceExplicit := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "audio-source" {
+				audioSourceExplicit = true
+			}
+		})
+		if audioSourceExplicit && *audioSource != string(airplay.AudioSourceMic) {
+			log.Fatalf("-mic requires -audio-source %s (got %q)", airplay.AudioSourceMic, *audioSource)
+		}
+		*audioSource = string(airplay.AudioSourceMic)
+	}
+	if *audioSource == string(airplay.AudioSourceMic) && *daemonize {
+		log.Fatal("-audio-source mic is not supported with -daemonize")
 	}
 	if *videoSource != "" {
 		if !airplay.HasInProcessGStreamer() {
@@ -326,6 +377,9 @@ func main() {
 		if *videoSource != "" {
 			log.Fatal("the selected receiver supports audio only")
 		}
+		if *camera != "" {
+			log.Fatal("-camera cannot be used with an audio-only receiver")
+		}
 		if device.AudioOnlyPort() == 0 {
 			log.Fatalf("%s does not advertise a supported audio-only endpoint", device.Name)
 		}
@@ -342,7 +396,7 @@ func main() {
 			log.Fatalf("failed to load credentials: %v", err)
 		}
 		config := airplay.AudioOnlyConfig{Password: credential, PortMin: portMin, PortMax: portMax}
-		if err := streamAudioOnly(ctx, device, config, *testMode, airplay.AudioSource(*audioSource), store, *expectedDeviceID); err != nil && ctx.Err() == nil {
+		if err := streamAudioOnly(ctx, device, config, *testMode, airplay.AudioSource(*audioSource), *mic, store, *expectedDeviceID); err != nil && ctx.Err() == nil {
 			log.Fatal(err)
 		}
 	}
@@ -619,6 +673,7 @@ func main() {
 		X11WindowID:   xid,
 		X11WindowName: *x11WindowName,
 		Display:       *display,
+		Camera:        *camera,
 		ShowCursor:    !*noCursor,
 	}
 	if *testMode {
@@ -776,7 +831,7 @@ func main() {
 
 	// Start audio capture and streaming unless disabled.
 	if !*noAudio && session.HasAudio() {
-		audioCapture, err := airplay.StartAudioCaptureWithSource(ctx, *testMode, session.AudioCodec(), airplay.AudioSource(*audioSource))
+		audioCapture, err := airplay.StartAudioCaptureWithOptions(ctx, *testMode, session.AudioCodec(), airplay.AudioSource(*audioSource), *mic)
 		if err != nil {
 			log.Printf("warning: audio capture failed: %v (continuing without audio)", err)
 		} else {
@@ -835,7 +890,7 @@ func discoverAudioTarget(ctx context.Context, target string, port int) (*airplay
 	return nil, fmt.Errorf("no supported audio-only endpoint discovered for %s", target)
 }
 
-func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config airplay.AudioOnlyConfig, testMode bool, route airplay.AudioSource, store *airplay.CredentialStore, expectedID string) error {
+func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config airplay.AudioOnlyConfig, testMode bool, route airplay.AudioSource, micDevice string, store *airplay.CredentialStore, expectedID string) error {
 	session, err := airplay.OpenAudioOnly(ctx, device, config, store, expectedID)
 	if errors.Is(err, airplay.ErrCredentialsRequired) && config.Password == "" && ctx.Err() == nil {
 		config.Password = readCredential(bufio.NewReader(os.Stdin), "Enter the receiver's configured password: ")
@@ -849,7 +904,7 @@ func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config a
 	}
 	defer session.Close()
 	var shared airplay.SharedAudioCapture
-	capture, err := shared.Acquire(ctx, testMode, airplay.AudioCodecALAC, route)
+	capture, err := shared.AcquireWithDevice(ctx, testMode, airplay.AudioCodecALAC, route, micDevice)
 	if err != nil {
 		return fmt.Errorf("audio-only capture: %w", err)
 	}
@@ -1072,6 +1127,46 @@ func runListDisplays(asJSON bool) error {
 			primaryTag = " [primary]"
 		}
 		fmt.Printf("[%d] %s (%s) %dx%d+%d+%d%s\n", d.Index, d.ID, d.Name, d.Width, d.Height, d.X, d.Y, primaryTag)
+	}
+	return nil
+}
+
+func runListCameras(asJSON bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cameras, err := airplay.ListCameras(ctx)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(cameras)
+	}
+	for _, c := range cameras {
+		fmt.Printf("[%d] %s (%s)\n", c.Index, c.Name, c.ID)
+	}
+	return nil
+}
+
+func runListMics(asJSON bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mics, err := airplay.ListMicrophones(ctx)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(mics)
+	}
+	for _, m := range mics {
+		defaultTag := ""
+		if m.Default {
+			defaultTag = " [default]"
+		}
+		fmt.Printf("[%d] %s (%s)%s\n", m.Index, m.Name, m.ID, defaultTag)
 	}
 	return nil
 }

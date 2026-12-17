@@ -3,12 +3,20 @@
 package airplay
 
 /*
-#cgo LDFLAGS: -lmfplat -luser32 -lgdi32
+#cgo LDFLAGS: -lmfplat -lmf -lmfreadwrite -lmfuuid -lole32 -luser32 -lgdi32
 #include <stdint.h>
+#include <stdlib.h>
 typedef struct DTWinVideo DTWinVideo;
+typedef struct DTWinCameraInfo {
+	char *id;
+	char *name;
+} DTWinCameraInfo;
 void dt_win_dimensions(int *width, int *height);
+int32_t dt_win_camera_list(DTWinCameraInfo **out_items, int *out_count);
+void dt_win_camera_list_free(DTWinCameraInfo *items, int count);
 DTWinVideo *dt_win_video_open(int width, int height, int fps, int bitrate,
-	int test, int cursor, int gop, int src_x, int src_y, int src_w, int src_h, int32_t *status);
+	int test, int cursor, int gop, int src_x, int src_y, int src_w, int src_h,
+	const char *camera_id, int32_t *status);
 void dt_win_video_close(DTWinVideo *video);
 int32_t dt_win_video_input(DTWinVideo *video, int64_t pts, int64_t duration, int number);
 int32_t dt_win_video_output(DTWinVideo *video, const void **data, uint32_t *size, int64_t *pts,
@@ -54,6 +62,49 @@ type windowsVideo struct {
 	parameters [2][]byte // SPS and PPS for receivers that attach after the first IDR
 }
 
+func listCamerasPlatform(ctx context.Context) ([]CaptureCamera, error) {
+	type result struct {
+		cameras []CaptureCamera
+		err     error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		var items *C.DTWinCameraInfo
+		var count C.int
+		status := C.dt_win_camera_list(&items, &count)
+		if status < 0 {
+			ch <- result{err: fmt.Errorf("enumerate Windows cameras: HRESULT 0x%08x", uint32(status))}
+			return
+		}
+		defer C.dt_win_camera_list_free(items, count)
+		if count <= 0 || items == nil {
+			ch <- result{cameras: nil}
+			return
+		}
+		slice := unsafe.Slice(items, int(count))
+		cameras := make([]CaptureCamera, 0, len(slice))
+		for _, item := range slice {
+			var id, name string
+			if item.id != nil {
+				id = C.GoString(item.id)
+			}
+			if item.name != nil {
+				name = C.GoString(item.name)
+			}
+			cameras = append(cameras, CaptureCamera{ID: id, Name: name})
+		}
+		ch <- result{cameras: cameras}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		return res.cameras, res.err
+	}
+}
+
 func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, test bool) (*ScreenCapture, error) {
 	if cfg.FPS <= 0 {
 		cfg.FPS = 30
@@ -62,7 +113,22 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
 		return nil, fmt.Errorf("native capture supports up to 240 fps")
 	}
 	var srcX, srcY, srcW, srcH int
-	if !test {
+	var cameraID string
+	if !test && cfg.Camera != "" {
+		cameras, err := ListCameras(startup)
+		if err != nil {
+			return nil, fmt.Errorf("enumerate cameras: %w", err)
+		}
+		selected, err := ResolveCamera(cameras, cfg.Camera)
+		if err != nil {
+			return nil, err
+		}
+		cameraID = selected.ID
+		log.Printf("[CAPTURE] selected Windows camera #%d %q (%s)", selected.Index, selected.Name, selected.ID)
+		if cfg.MaxWidth <= 0 || cfg.MaxHeight <= 0 {
+			cfg.MaxWidth, cfg.MaxHeight = 1280, 720
+		}
+	} else if !test {
 		displays, err := ListDisplays(startup)
 		if err != nil {
 			if cfg.Display != "" {
@@ -104,7 +170,7 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
 		frames: make(chan VideoAccessUnit, 8), done: make(chan struct{}),
 	}
 	started := make(chan error, 1)
-	go source.run(cfg, test, bitrate, srcX, srcY, srcW, srcH, started)
+	go source.run(cfg, test, bitrate, srcX, srcY, srcW, srcH, cameraID, started)
 	probe, done := context.WithTimeout(startup, captureStartupProbeTimeout(cfg.FPS))
 	defer done()
 	select {
@@ -132,18 +198,27 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
 	return capture, nil
 }
 
-func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate, srcX, srcY, srcW, srcH int, started chan<- error) {
+func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate, srcX, srcY, srcW, srcH int, cameraID string, started chan<- error) {
 	defer close(s.done)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	fps := cfg.FPS
 	var status C.int32_t
+	var cCameraID *C.char
+	if !test && cameraID != "" {
+		cCameraID = C.CString(cameraID)
+		defer C.free(unsafe.Pointer(cCameraID))
+	}
 	encoder := C.dt_win_video_open(C.int(cfg.MaxWidth), C.int(cfg.MaxHeight), C.int(fps), C.int(bitrate*1000),
 		winBool(test), winBool(cfg.ShowCursor), C.int(keyframeIntervalFrames(fps)),
-		C.int(srcX), C.int(srcY), C.int(srcW), C.int(srcH), &status)
+		C.int(srcX), C.int(srcY), C.int(srcW), C.int(srcH), cCameraID, &status)
 	if encoder == nil {
-		started <- fmt.Errorf("start Media Foundation H.264 encoder: HRESULT 0x%08x", uint32(status))
+		if !test && cameraID != "" {
+			started <- fmt.Errorf("start Media Foundation camera/H.264 capture: HRESULT 0x%08x", uint32(status))
+		} else {
+			started <- fmt.Errorf("start Media Foundation H.264 encoder: HRESULT 0x%08x", uint32(status))
+		}
 		return
 	}
 	defer C.dt_win_video_close(encoder)

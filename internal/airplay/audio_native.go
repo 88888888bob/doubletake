@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log"
 	"math"
 	"time"
 )
@@ -20,14 +21,39 @@ type nativePCMInput struct {
 	volume *capturedOutputVolume
 }
 
-var openNativeMonitor func(context.Context) (nativePCMInput, error)
+var (
+	openNativeMonitor func(context.Context) (nativePCMInput, error)
+	openNativeMic     func(context.Context, string) (nativePCMInput, error)
+)
 
-func startNativeAudio(ctx context.Context, cancel context.CancelFunc, test bool, codec AudioCodec, route AudioSource) (*AudioCapture, error) {
+func startNativeAudio(ctx context.Context, cancel context.CancelFunc, test bool, codec AudioCodec, route AudioSource, device string) (*AudioCapture, error) {
 	var input nativePCMInput
 	switch {
 	case test:
 		tone := &nativeTestTone{ctx: ctx, origin: time.Now()}
 		input = nativePCMInput{read: tone.next}
+	case route == AudioSourceMic:
+		if openNativeMic == nil {
+			return nil, fmt.Errorf("microphone audio requires a native Windows build")
+		}
+		resolvedID := ""
+		if device != "" {
+			mics, err := ListMicrophones(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("enumerate microphones: %w", err)
+			}
+			selected, err := ResolveMicrophone(mics, device)
+			if err != nil {
+				return nil, err
+			}
+			resolvedID = selected.ID
+			log.Printf("[AUDIO] selected Windows microphone #%d %q (%s)", selected.Index, selected.Name, selected.ID)
+		}
+		var err error
+		input, err = openNativeMic(ctx, resolvedID)
+		if err != nil {
+			return nil, err
+		}
 	case route != AudioSourceMonitor:
 		return nil, fmt.Errorf("the selectable audio output requires a GStreamer build")
 	case openNativeMonitor == nil:

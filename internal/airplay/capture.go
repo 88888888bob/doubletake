@@ -40,6 +40,7 @@ type CaptureConfig struct {
 	X11WindowID   uint64
 	X11WindowName string
 	Display       string // target display selector: empty/"primary", "secondary", 1-based index, ID, or name
+	Camera        string // target camera selector: "default", 1-based index, ID, or name (empty = desktop capture)
 
 	ShowCursor bool // show the mouse cursor in the captured video (Wayland and X11)
 
@@ -262,6 +263,9 @@ func PrepareCapture(ctx context.Context, cfg CaptureConfig) (*CapturePreparation
 			return nil, ErrMediaPlaybackRequiresGStreamer
 		}
 		return prepareNativeVideo(ctx, cfg, false)
+	}
+	if cfg.Camera != "" {
+		return nil, fmt.Errorf("camera capture is currently supported only on native Windows builds")
 	}
 	kind := capturePreparationX11
 	if cfg.MediaSource != "" {
