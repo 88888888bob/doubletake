@@ -682,6 +682,11 @@ func (e *Engine) runSession(ctx context.Context, sess *activeMirrorSession, req 
 	}
 	defer sink.Close()
 
+	// Ensure the hardware encoder emits a fresh IDR after the sink's startSequence.
+	if capture != nil {
+		_ = capture.RequestKeyFrame()
+	}
+
 	e.emitState("streaming", fmt.Sprintf("Mirroring to %s", info.Name))
 
 	statsDone := make(chan struct{})

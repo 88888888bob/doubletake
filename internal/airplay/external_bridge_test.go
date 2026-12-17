@@ -217,9 +217,10 @@ func TestExternalBridgeEndToEndWithReceiver(t *testing.T) {
 		videoDone <- session.StreamFrames(streamCtx, sink.AsCapture(), 0)
 	}()
 
+	var audioSrc *ExternalAudioSource
 	var audioDone chan error
 	if session.HasAudio() {
-		audioSrc := NewExternalAudioSource()
+		audioSrc = NewExternalAudioSource()
 		audioCap, err := StartExternalAudio(streamCtx, session.AudioCodec(), audioSrc)
 		if err != nil {
 			t.Fatalf("start external audio: %v", err)
@@ -229,34 +230,40 @@ func TestExternalBridgeEndToEndWithReceiver(t *testing.T) {
 		go func() {
 			audioDone <- session.StreamAudio(streamCtx, audioCap, session.AudioStream())
 		}()
-		pcm := make([]byte, alacScreenFrameSamples*audioBytesPerSampleFrame)
-		for i := 0; i < 4; i++ {
-			_ = audioSrc.PushPCM(pcm, time.Now().Add(time.Duration(i)*8*time.Millisecond), false)
-		}
 	}
 
-	// Valid minimal baseline SPS + PPS + IDR + non-IDR Annex-B frames.
-	sps := []byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x47, 0xfe, 0xc8}
-	pps := []byte{0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80}
+	// Valid baseline SPS + PPS + IDR + non-IDR Annex-B frames.
+	sps := []byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0xf8, 0x0a, 0x00, 0xb7, 0x20}
+	pps := []byte{0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x06, 0xe2}
 	idr := []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0}
 	pFrame := []byte{0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x24, 0x6c}
 
 	keyUnit := append(append(append([]byte(nil), sps...), pps...), idr...)
-	now := time.Now()
-	if err := videoSrc.PushAccessUnit(keyUnit, now); err != nil {
-		t.Fatalf("push keyframe: %v", err)
-	}
-	if err := videoSrc.PushAccessUnit(pFrame, now.Add(33*time.Millisecond)); err != nil {
-		t.Fatalf("push p-frame: %v", err)
-	}
+	pcm := make([]byte, alacScreenFrameSamples*audioBytesPerSampleFrame)
 
+	// BroadcastCapture reserves sequence=1 while waiting for the first read before
+	// AddBackpressuredSink registers, so push multiple keyframes and audio blocks
+	// at a steady cadence until the receiver observes both streams.
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	for i := 0; time.Now().Before(deadline); i++ {
+		ts := time.Now()
+		unit := pFrame
+		if i%3 == 0 {
+			unit = keyUnit
+		}
+		if err := videoSrc.PushAccessUnit(unit, ts); err != nil {
+			t.Fatalf("push video frame #%d: %v", i, err)
+		}
+		if audioSrc != nil {
+			for j := 0; j < 2; j++ {
+				_ = audioSrc.PushPCM(pcm, ts.Add(time.Duration(j)*8*time.Millisecond), false)
+			}
+		}
 		stats := server.Stats()
 		if stats.VideoPackets > 0 && (!session.HasAudio() || stats.AudioPackets > 0) {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	stats := server.Stats()
 	if stats.VideoPackets == 0 {
@@ -268,6 +275,9 @@ func TestExternalBridgeEndToEndWithReceiver(t *testing.T) {
 
 	cancelStream()
 	videoSrc.Close(nil)
+	if audioSrc != nil {
+		audioSrc.Close(nil)
+	}
 	<-videoDone
 	if audioDone != nil {
 		<-audioDone
