@@ -5,8 +5,17 @@ package airplay
 /*
 #cgo LDFLAGS: -lole32 -luuid -lavrt
 #include <stdint.h>
+#include <stdlib.h>
 typedef struct DTLoopback DTLoopback;
+typedef struct DTWinAudioDevice {
+	char *id;
+	char *name;
+	int is_default;
+} DTWinAudioDevice;
+int32_t dt_win_mic_list(DTWinAudioDevice **out_items, int *out_count);
+void dt_win_mic_list_free(DTWinAudioDevice *items, int count);
 DTLoopback *dt_loopback_open(int32_t *status, const char **stage, uint32_t *scheduler_error);
+DTLoopback *dt_mic_open(const char *device_id, int32_t *status, const char **stage, uint32_t *scheduler_error);
 int32_t dt_loopback_pull(DTLoopback *capture, const void **bytes, int *size,
     int64_t *age, int *timestamp_valid, int *discontinuity);
 void dt_loopback_close(DTLoopback *capture);
@@ -22,9 +31,71 @@ import (
 	"unsafe"
 )
 
-func init() { openNativeMonitor = openWindowsMonitor }
+func init() {
+	openNativeMonitor = openWindowsMonitor
+	openNativeMic = openWindowsMic
+}
+
+func listMicrophonesPlatform(ctx context.Context) ([]AudioInputDevice, error) {
+	type result struct {
+		mics []AudioInputDevice
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		var items *C.DTWinAudioDevice
+		var count C.int
+		status := C.dt_win_mic_list(&items, &count)
+		if status < 0 {
+			ch <- result{err: fmt.Errorf("enumerate Windows microphones: HRESULT 0x%08x", uint32(status))}
+			return
+		}
+		defer C.dt_win_mic_list_free(items, count)
+		if count <= 0 || items == nil {
+			ch <- result{mics: nil}
+			return
+		}
+		slice := unsafe.Slice(items, int(count))
+		mics := make([]AudioInputDevice, 0, len(slice))
+		for _, item := range slice {
+			var id, name string
+			if item.id != nil {
+				id = C.GoString(item.id)
+			}
+			if item.name != nil {
+				name = C.GoString(item.name)
+			}
+			mics = append(mics, AudioInputDevice{
+				ID:      id,
+				Name:    name,
+				Default: item.is_default != 0,
+			})
+		}
+		ch <- result{mics: mics}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		return res.mics, res.err
+	}
+}
 
 func openWindowsMonitor(lifetime context.Context) (nativePCMInput, error) {
+	return openWindowsAudio(lifetime, false, "")
+}
+
+func openWindowsMic(lifetime context.Context, deviceID string) (nativePCMInput, error) {
+	return openWindowsAudio(lifetime, true, deviceID)
+}
+
+func openWindowsAudio(lifetime context.Context, isMic bool, deviceID string) (nativePCMInput, error) {
+	label := "loopback"
+	if isMic {
+		label = "microphone"
+	}
 	ctx, cancel := context.WithCancel(lifetime)
 	started := make(chan error, 1)
 	ended := make(chan struct{})
@@ -38,16 +109,28 @@ func openWindowsMonitor(lifetime context.Context) (nativePCMInput, error) {
 		var status C.int32_t
 		var stage *C.char
 		var schedulerError C.uint32_t
-		capture := C.dt_loopback_open(&status, &stage, &schedulerError)
+		var capture *C.DTLoopback
+		if isMic {
+			var cID *C.char
+			if deviceID != "" {
+				cID = C.CString(deviceID)
+			}
+			capture = C.dt_mic_open(cID, &status, &stage, &schedulerError)
+			if cID != nil {
+				C.free(unsafe.Pointer(cID))
+			}
+		} else {
+			capture = C.dt_loopback_open(&status, &stage, &schedulerError)
+		}
 		if capture == nil {
-			started <- fmt.Errorf("start WASAPI loopback: %s (HRESULT 0x%08x)", C.GoString(stage), uint32(status))
+			started <- fmt.Errorf("start WASAPI %s: %s (HRESULT 0x%08x)", label, C.GoString(stage), uint32(status))
 			return
 		}
 		defer C.dt_loopback_close(capture)
 		if schedulerError != 0 {
-			dbg("[AUDIO] WASAPI multimedia scheduling unavailable (Windows error %d)", uint32(schedulerError))
+			dbg("[AUDIO] WASAPI %s multimedia scheduling unavailable (Windows error %d)", label, uint32(schedulerError))
 		} else {
-			dbg("[AUDIO] WASAPI capture registered with Windows multimedia scheduling")
+			dbg("[AUDIO] WASAPI %s capture registered with Windows multimedia scheduling", label)
 		}
 		started <- nil
 
@@ -60,7 +143,7 @@ func openWindowsMonitor(lifetime context.Context) (nativePCMInput, error) {
 			var timestampValid, discontinuity C.int
 			status := C.dt_loopback_pull(capture, &data, &size, &age, &timestampValid, &discontinuity)
 			if status < 0 {
-				failure = fmt.Errorf("read WASAPI loopback: HRESULT 0x%08x", uint32(status))
+				failure = fmt.Errorf("read WASAPI %s: HRESULT 0x%08x", label, uint32(status))
 				return
 			}
 

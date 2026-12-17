@@ -6,12 +6,15 @@
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
+#include <mfreadwrite.h>
 #include <mftransform.h>
 #include <icodecapi.h>
 #include <codecapi.h>
 #include <oleauto.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
 
 // CLSID_CMSH264EncoderMFT from wmcodecdsp.h. That header pulls in legacy
 // DirectShow declarations that clash with icodecapi.h in newer MinGW headers.
@@ -24,18 +27,39 @@ static const GUID dt_AVEncCommonRateControlMode = {STATIC_CODECAPI_AVEncCommonRa
 static const GUID dt_AVEncMPVGOPSize = {STATIC_CODECAPI_AVEncMPVGOPSize};
 static const GUID dt_AVEncMPVDefaultBPictureCount = {STATIC_CODECAPI_AVEncMPVDefaultBPictureCount};
 
+static const GUID dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE = {0xc60ac5fe, 0x252a, 0x478f, {0xa0, 0xef, 0xbc, 0x8f, 0xa5, 0xf7, 0xca, 0xd3}};
+static const GUID dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID = {0x8ac3587a, 0x4ae7, 0x42d8, {0x99, 0xe0, 0x0a, 0x60, 0x13, 0xee, 0xf9, 0x0f}};
+static const GUID dt_MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME = {0x60d0e559, 0x52f8, 0x4fa2, {0xbb, 0xce, 0xac, 0xdb, 0x34, 0xa8, 0xec, 0x01}};
+static const GUID dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK = {0x58f0aad8, 0x22bf, 0x4f8a, {0xbb, 0x3d, 0xd2, 0xc4, 0x97, 0x8c, 0x6e, 0x2f}};
+static const GUID dt_MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = {0xfb394f3d, 0xccf1, 0x42ee, {0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d}};
+static const GUID dt_MF_MT_DEFAULT_STRIDE = {0x644b4e48, 0x1e02, 0x4516, {0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6}};
+static const GUID dt_IID_IMFMediaSource = {0x279a808d, 0xaec7, 0x40c8, {0x9c, 0x6b, 0xa6, 0xb4, 0x92, 0xc7, 0x8a, 0x66}};
+static const GUID dt_IID_IMF2DBuffer = {0x7dc9d5f9, 0x9ed9, 0x44ec, {0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb}};
+
+typedef struct DTWinCameraInfo {
+    char *id;
+    char *name;
+} DTWinCameraInfo;
+
 typedef struct DTWinVideo {
     IMFTransform *encoder;
     ICodecAPI *controls;
+    BOOL co_initialized;
     BOOL mf_started;
     BOOL test;
     BOOL cursor;
+    BOOL camera;
     int width, height, fps;
     int src_x, src_y, src_w, src_h;
     HDC screen, target;
     HBITMAP bitmap;
     HGDIOBJ previous;
     BYTE *rgb;
+    IMFMediaSource *cam_source;
+    IMFSourceReader *cam_reader;
+    int cam_w, cam_h, cam_stride;
+    BYTE *cam_nv12;
+    BOOL cam_have_frame;
     BYTE *encoded;
     size_t capacity;
     BYTE *configuration;
@@ -64,16 +88,137 @@ void dt_win_video_close(DTWinVideo *video) {
     if (video->bitmap) DeleteObject(video->bitmap);
     if (video->target) DeleteDC(video->target);
     if (video->screen) ReleaseDC(NULL, video->screen);
+    if (video->cam_reader) IMFSourceReader_Release(video->cam_reader);
+    if (video->cam_source) {
+        IMFMediaSource_Shutdown(video->cam_source);
+        IMFMediaSource_Release(video->cam_source);
+    }
+    free(video->cam_nv12);
     if (video->controls) ICodecAPI_Release(video->controls);
     if (video->encoder) {
         IMFTransform_ProcessMessage(video->encoder, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         IMFTransform_Release(video->encoder);
     }
     if (video->mf_started) MFShutdown();
-    CoUninitialize();
+    if (video->co_initialized) CoUninitialize();
     free(video->encoded);
     if (video->configuration) CoTaskMemFree(video->configuration);
     free(video);
+}
+
+static char *dt_win_utf16_to_utf8(const WCHAR *ws) {
+    if (!ws) return NULL;
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, NULL, 0, NULL, NULL);
+    if (len <= 0) return NULL;
+    char *out = malloc((size_t)len);
+    if (!out) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, len, NULL, NULL) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static WCHAR *dt_win_utf8_to_utf16(const char *s) {
+    if (!s) return NULL;
+    int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (len <= 0) return NULL;
+    WCHAR *out = malloc((size_t)len * sizeof(WCHAR));
+    if (!out) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, out, len) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+void dt_win_camera_list_free(DTWinCameraInfo *items, int count) {
+    if (!items) return;
+    for (int i = 0; i < count; i++) {
+        free(items[i].id);
+        free(items[i].name);
+    }
+    free(items);
+}
+
+int32_t dt_win_camera_list(DTWinCameraInfo **out_items, int *out_count) {
+    *out_items = NULL;
+    *out_count = 0;
+    BOOL co_init = FALSE;
+    BOOL mf_init = FALSE;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (hr == RPC_E_CHANGED_MODE) {
+        hr = S_OK;
+    } else if (SUCCEEDED(hr)) {
+        co_init = TRUE;
+    } else {
+        return hr;
+    }
+
+    IMFAttributes *attrs = NULL;
+    IMFActivate **devices = NULL;
+    UINT32 count = 0;
+    DTWinCameraInfo *items = NULL;
+
+    hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (FAILED(hr)) goto done;
+    mf_init = TRUE;
+
+    hr = MFCreateAttributes(&attrs, 1);
+    if (SUCCEEDED(hr)) {
+        hr = IMFAttributes_SetGUID(attrs, &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = MFEnumDeviceSources(attrs, &devices, &count);
+    }
+    if (FAILED(hr) || count == 0) goto done;
+
+    items = calloc(count, sizeof(*items));
+    if (!items) {
+        hr = E_OUTOFMEMORY;
+        goto done;
+    }
+    int valid = 0;
+    for (UINT32 i = 0; i < count; i++) {
+        WCHAR *link = NULL;
+        WCHAR *name = NULL;
+        UINT32 len = 0;
+        if (SUCCEEDED(IMFAttributes_GetAllocatedString((IMFAttributes *)devices[i],
+                &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link, &len))) {
+            items[valid].id = dt_win_utf16_to_utf8(link);
+            CoTaskMemFree(link);
+        }
+        len = 0;
+        if (SUCCEEDED(IMFAttributes_GetAllocatedString((IMFAttributes *)devices[i],
+                &dt_MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &len))) {
+            items[valid].name = dt_win_utf16_to_utf8(name);
+            CoTaskMemFree(name);
+        }
+        if (items[valid].id && items[valid].id[0]) {
+            valid++;
+        } else {
+            free(items[valid].id);
+            free(items[valid].name);
+            items[valid].id = NULL;
+            items[valid].name = NULL;
+        }
+    }
+    *out_items = items;
+    *out_count = valid;
+    items = NULL;
+
+done:
+    if (items) dt_win_camera_list_free(items, (int)count);
+    if (devices) {
+        for (UINT32 i = 0; i < count; i++) {
+            if (devices[i]) IMFActivate_Release(devices[i]);
+        }
+        CoTaskMemFree(devices);
+    }
+    if (attrs) IMFAttributes_Release(attrs);
+    if (mf_init) MFShutdown();
+    if (co_init) CoUninitialize();
+    return hr;
 }
 
 static HRESULT dt_win_media_type(DTWinVideo *video, BOOL output, int bitrate) {
@@ -97,24 +242,134 @@ static HRESULT dt_win_media_type(DTWinVideo *video, BOOL output, int bitrate) {
     return hr;
 }
 
+static void dt_win_nv12_fill_black(BYTE *nv12, int w, int h) {
+    int pixels = w * h;
+    memset(nv12, 16, (size_t)pixels);
+    memset(nv12 + pixels, 128, (size_t)(pixels / 2));
+}
+
+static HRESULT dt_win_camera_open(DTWinVideo *video, const char *camera_id) {
+    WCHAR *target_id = dt_win_utf8_to_utf16(camera_id);
+    if (!target_id) return E_OUTOFMEMORY;
+
+    IMFAttributes *enum_attrs = NULL;
+    IMFActivate **devices = NULL;
+    UINT32 count = 0;
+    IMFAttributes *reader_attrs = NULL;
+    IMFMediaType *req_type = NULL;
+    IMFMediaType *cur_type = NULL;
+    HRESULT hr = MFCreateAttributes(&enum_attrs, 1);
+    if (SUCCEEDED(hr)) {
+        hr = IMFAttributes_SetGUID(enum_attrs, &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = MFEnumDeviceSources(enum_attrs, &devices, &count);
+    }
+    if (SUCCEEDED(hr)) {
+        BOOL found = FALSE;
+        for (UINT32 i = 0; i < count; i++) {
+            WCHAR *link = NULL;
+            UINT32 len = 0;
+            if (SUCCEEDED(IMFAttributes_GetAllocatedString((IMFAttributes *)devices[i],
+                    &dt_MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link, &len))) {
+                if (link && _wcsicmp(link, target_id) == 0) {
+                    hr = IMFActivate_ActivateObject(devices[i], &dt_IID_IMFMediaSource, (void **)&video->cam_source);
+                    found = TRUE;
+                }
+                CoTaskMemFree(link);
+                if (found) break;
+            }
+        }
+        if (!found) hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = MFCreateAttributes(&reader_attrs, 1);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = IMFAttributes_SetUINT32(reader_attrs, &dt_MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = MFCreateSourceReaderFromMediaSource(video->cam_source, reader_attrs, &video->cam_reader);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = MFCreateMediaType(&req_type);
+    }
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetGUID(req_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_SetGUID(req_type, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+    if (SUCCEEDED(hr)) {
+        hr = IMFSourceReader_SetCurrentMediaType(video->cam_reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, req_type);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = IMFSourceReader_GetCurrentMediaType(video->cam_reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur_type);
+    }
+    if (SUCCEEDED(hr)) {
+        UINT64 frame_size = 0;
+        hr = IMFMediaType_GetUINT64(cur_type, &MF_MT_FRAME_SIZE, &frame_size);
+        if (SUCCEEDED(hr)) {
+            video->cam_w = (int)(frame_size >> 32);
+            video->cam_h = (int)(uint32_t)frame_size;
+        }
+        UINT32 stride_u32 = 0;
+        if (SUCCEEDED(IMFMediaType_GetUINT32(cur_type, &dt_MF_MT_DEFAULT_STRIDE, &stride_u32))) {
+            int s = (int)(int32_t)stride_u32;
+            video->cam_stride = s < 0 ? -s : s;
+        }
+        if (video->cam_stride < video->cam_w) {
+            video->cam_stride = video->cam_w;
+        }
+        if (video->cam_w < 2 || video->cam_h < 2) {
+            hr = MF_E_INVALIDMEDIATYPE;
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        video->cam_nv12 = malloc((size_t)(video->width * video->height * 3 / 2));
+        if (!video->cam_nv12) {
+            hr = E_OUTOFMEMORY;
+        } else {
+            dt_win_nv12_fill_black(video->cam_nv12, video->width, video->height);
+        }
+    }
+
+    if (cur_type) IMFMediaType_Release(cur_type);
+    if (req_type) IMFMediaType_Release(req_type);
+    if (reader_attrs) IMFAttributes_Release(reader_attrs);
+    if (devices) {
+        for (UINT32 i = 0; i < count; i++) {
+            if (devices[i]) IMFActivate_Release(devices[i]);
+        }
+        CoTaskMemFree(devices);
+    }
+    if (enum_attrs) IMFAttributes_Release(enum_attrs);
+    free(target_id);
+    return hr;
+}
+
 DTWinVideo *dt_win_video_open(int width, int height, int fps, int bitrate,
-        int test, int cursor, int gop, int src_x, int src_y, int src_w, int src_h, int32_t *status) {
+        int test, int cursor, int gop, int src_x, int src_y, int src_w, int src_h,
+        const char *camera_id, int32_t *status) {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr)) {
+    BOOL co_init = FALSE;
+    if (hr == RPC_E_CHANGED_MODE) {
+        hr = S_OK;
+    } else if (SUCCEEDED(hr)) {
+        co_init = TRUE;
+    } else {
         *status = hr;
         return NULL;
     }
     DTWinVideo *video = calloc(1, sizeof(*video));
     if (!video) {
-        CoUninitialize();
+        if (co_init) CoUninitialize();
         *status = E_OUTOFMEMORY;
         return NULL;
     }
+    video->co_initialized = co_init;
     video->width = width;
     video->height = height;
     video->fps = fps;
     video->test = test;
     video->cursor = cursor;
+    video->camera = (!test && camera_id && camera_id[0] != '\0');
     video->src_x = src_x;
     video->src_y = src_y;
     video->src_w = src_w;
@@ -141,7 +396,10 @@ DTWinVideo *dt_win_video_open(int width, int height, int fps, int bitrate,
     if (SUCCEEDED(hr)) hr = IMFTransform_ProcessMessage(video->encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (FAILED(hr)) goto fail;
 
-    if (!test) {
+    if (video->camera) {
+        hr = dt_win_camera_open(video, camera_id);
+        if (FAILED(hr)) goto fail;
+    } else if (!test) {
         SetProcessDPIAware();
         video->screen = GetDC(NULL);
         if (!video->screen) {
@@ -230,6 +488,159 @@ static void dt_win_nv12(DTWinVideo *video, BYTE *nv12) {
     }
 }
 
+static void dt_win_nv12_scale(DTWinVideo *video, const BYTE *src, int pitch) {
+    int sw = video->cam_w, sh = video->cam_h;
+    int w = video->width, h = video->height;
+    if (sw < 2 || sh < 2 || w < 2 || h < 2) return;
+    const BYTE *src_y = src;
+    const BYTE *src_uv = src + (size_t)pitch * (size_t)sh;
+    BYTE *dst_y = video->cam_nv12;
+    BYTE *dst_uv = video->cam_nv12 + (size_t)w * (size_t)h;
+
+    int dw = w, dh = h;
+    if ((int64_t)dw * sh > (int64_t)dh * sw) dw = (int)((int64_t)dh * sw / sh);
+    else dh = (int)((int64_t)dw * sh / sw);
+    dw &= ~1;
+    dh &= ~1;
+    if (dw < 2) dw = 2;
+    if (dh < 2) dh = 2;
+    int dx = ((w - dw) / 2) & ~1;
+    int dy = ((h - dh) / 2) & ~1;
+
+    if (dx == 0 && dy == 0 && dw == sw && dh == sh) {
+        for (int y = 0; y < h; y++) {
+            memcpy(dst_y + (size_t)y * (size_t)w, src_y + (size_t)y * (size_t)pitch, (size_t)w);
+        }
+        for (int y = 0; y < h / 2; y++) {
+            memcpy(dst_uv + (size_t)y * (size_t)w, src_uv + (size_t)y * (size_t)pitch, (size_t)w);
+        }
+        return;
+    }
+
+    for (int y = 0; y < dh; y++) {
+        int sy = y * sh / dh;
+        const BYTE *srow = src_y + (size_t)sy * (size_t)pitch;
+        BYTE *drow = dst_y + (size_t)(dy + y) * (size_t)w + (size_t)dx;
+        if (dw == sw) {
+            memcpy(drow, srow, (size_t)dw);
+        } else {
+            for (int x = 0; x < dw; x++) {
+                drow[x] = srow[x * sw / dw];
+            }
+        }
+    }
+
+    int half_sh = sh / 2;
+    int half_dh = dh / 2;
+    int half_sw = sw / 2;
+    int half_dw = dw / 2;
+    for (int y = 0; y < half_dh; y++) {
+        int sy = y * half_sh / half_dh;
+        const BYTE *srow = src_uv + (size_t)sy * (size_t)pitch;
+        BYTE *drow = dst_uv + (size_t)(dy / 2 + y) * (size_t)w + (size_t)dx;
+        if (half_dw == half_sw) {
+            memcpy(drow, srow, (size_t)dw);
+        } else {
+            for (int x = 0; x < half_dw; x++) {
+                int sx = (x * half_sw / half_dw) * 2;
+                drow[x * 2] = srow[sx];
+                drow[x * 2 + 1] = srow[sx + 1];
+            }
+        }
+    }
+}
+
+static HRESULT dt_win_camera_frame(DTWinVideo *video, BYTE *dst_nv12) {
+    IMFSample *sample = NULL;
+    DWORD flags = 0;
+    HRESULT hr = S_OK;
+    int attempts = video->cam_have_frame ? 1 : 30;
+    for (int i = 0; i < attempts; i++) {
+        hr = IMFSourceReader_ReadSample(video->cam_reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, &flags, NULL, &sample);
+        if (FAILED(hr)) return hr;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+            if (sample) IMFSample_Release(sample);
+            return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+        }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            IMFMediaType *cur_type = NULL;
+            if (SUCCEEDED(IMFSourceReader_GetCurrentMediaType(video->cam_reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur_type))) {
+                UINT64 frame_size = 0;
+                if (SUCCEEDED(IMFMediaType_GetUINT64(cur_type, &MF_MT_FRAME_SIZE, &frame_size))) {
+                    int nw = (int)(frame_size >> 32);
+                    int nh = (int)(uint32_t)frame_size;
+                    if (nw >= 2 && nh >= 2 && (nw != video->cam_w || nh != video->cam_h)) {
+                        video->cam_w = nw;
+                        video->cam_h = nh;
+                        dt_win_nv12_fill_black(video->cam_nv12, video->width, video->height);
+                    }
+                }
+                UINT32 stride_u32 = 0;
+                if (SUCCEEDED(IMFMediaType_GetUINT32(cur_type, &dt_MF_MT_DEFAULT_STRIDE, &stride_u32))) {
+                    int s = (int)(int32_t)stride_u32;
+                    video->cam_stride = s < 0 ? -s : s;
+                }
+                if (video->cam_stride < video->cam_w) {
+                    video->cam_stride = video->cam_w;
+                }
+                IMFMediaType_Release(cur_type);
+            }
+        }
+        if (sample) break;
+        if (video->cam_have_frame) {
+            memcpy(dst_nv12, video->cam_nv12, (size_t)(video->width * video->height * 3 / 2));
+            return S_OK;
+        }
+    }
+    if (!sample) return E_FAIL;
+
+    IMFMediaBuffer *buffer = NULL;
+    IMF2DBuffer *buf2d = NULL;
+    hr = IMFSample_ConvertToContiguousBuffer(sample, &buffer);
+    if (SUCCEEDED(hr)) {
+        BYTE *scanline0 = NULL;
+        LONG pitch = 0;
+        if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &dt_IID_IMF2DBuffer, (void **)&buf2d)) &&
+                SUCCEEDED(IMF2DBuffer_Lock2D(buf2d, &scanline0, &pitch))) {
+            if (pitch >= video->cam_w) {
+                dt_win_nv12_scale(video, scanline0, (int)pitch);
+                video->cam_have_frame = TRUE;
+                IMF2DBuffer_Unlock2D(buf2d);
+            } else {
+                IMF2DBuffer_Unlock2D(buf2d);
+                IMF2DBuffer_Release(buf2d);
+                buf2d = NULL;
+            }
+        } else if (buf2d) {
+            IMF2DBuffer_Release(buf2d);
+            buf2d = NULL;
+        }
+        if (!buf2d) {
+            BYTE *raw = NULL;
+            DWORD max_len = 0, cur_len = 0;
+            hr = IMFMediaBuffer_Lock(buffer, &raw, &max_len, &cur_len);
+            if (SUCCEEDED(hr)) {
+                int pitch_1d = video->cam_stride >= video->cam_w ? video->cam_stride : video->cam_w;
+                DWORD needed = (DWORD)(pitch_1d * video->cam_h * 3 / 2);
+                if (cur_len >= needed) {
+                    dt_win_nv12_scale(video, raw, pitch_1d);
+                    video->cam_have_frame = TRUE;
+                } else {
+                    hr = MF_E_BUFFERTOOSMALL;
+                }
+                IMFMediaBuffer_Unlock(buffer);
+            }
+        }
+    }
+    if (buf2d) IMF2DBuffer_Release(buf2d);
+    if (buffer) IMFMediaBuffer_Release(buffer);
+    IMFSample_Release(sample);
+    if (SUCCEEDED(hr)) {
+        memcpy(dst_nv12, video->cam_nv12, (size_t)(video->width * video->height * 3 / 2));
+    }
+    return hr;
+}
+
 int32_t dt_win_video_input(DTWinVideo *video, int64_t pts, int64_t duration, int number) {
     int pixels = video->width * video->height;
     DWORD bytes = pixels * 3 / 2;
@@ -246,6 +657,8 @@ int32_t dt_win_video_input(DTWinVideo *video, int64_t pts, int64_t duration, int
                     data[y * video->width + x] = ((x / 32 + y / 32 + number / 2) & 1) ? 188 : 54;
             }
             memset(data + pixels, 128, pixels / 2);
+        } else if (video->camera) {
+            hr = dt_win_camera_frame(video, data);
         } else if (dt_win_screen(video)) {
             dt_win_nv12(video, data);
         } else {

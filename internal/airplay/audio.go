@@ -257,6 +257,12 @@ func StartAudioCapture(ctx context.Context, testTone bool, codec AudioCodec) (*A
 // StartAudioCaptureWithSource captures the selected audio route. An empty
 // source monitors the default local output.
 func StartAudioCaptureWithSource(ctx context.Context, testTone bool, codec AudioCodec, source AudioSource) (*AudioCapture, error) {
+	return StartAudioCaptureWithOptions(ctx, testTone, codec, source, "")
+}
+
+// StartAudioCaptureWithOptions captures the selected audio route and optional
+// input device selector (for microphone capture on native Windows builds).
+func StartAudioCaptureWithOptions(ctx context.Context, testTone bool, codec AudioCodec, source AudioSource, device string) (*AudioCapture, error) {
 	if err := ValidateAudioSource(string(source)); err != nil {
 		return nil, err
 	}
@@ -269,11 +275,15 @@ func StartAudioCaptureWithSource(ctx context.Context, testTone bool, codec Audio
 		return nil, fmt.Errorf("unsupported audio codec %d", codec)
 	}
 	if !HasInProcessGStreamer() {
-		capture, err := startNativeAudio(captureCtx, cancel, testTone, codec, source)
+		capture, err := startNativeAudio(captureCtx, cancel, testTone, codec, source, device)
 		if err != nil {
 			cancel()
 		}
 		return capture, err
+	}
+	if !testTone && source == AudioSourceMic {
+		cancel()
+		return nil, fmt.Errorf("microphone audio source requires a native Windows build")
 	}
 	_, codecSPF, _, _, _, _ := codec.Info()
 

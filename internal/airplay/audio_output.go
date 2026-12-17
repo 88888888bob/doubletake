@@ -19,15 +19,16 @@ type AudioSource string
 const (
 	AudioSourceOutput     AudioSource = "output"
 	AudioSourceMonitor    AudioSource = "monitor"
+	AudioSourceMic        AudioSource = "mic"
 	DefaultAudioSource                = AudioSourceMonitor
 	stableAudioOutputName             = "doubletake"
 )
 
 func ValidateAudioSource(source string) error {
-	if source == "" || AudioSource(source) == AudioSourceOutput || AudioSource(source) == AudioSourceMonitor {
+	if source == "" || AudioSource(source) == AudioSourceOutput || AudioSource(source) == AudioSourceMonitor || AudioSource(source) == AudioSourceMic {
 		return nil
 	}
-	return fmt.Errorf("unknown audio source %q (use output or monitor)", source)
+	return fmt.Errorf("unknown audio source %q (use output, monitor, or mic)", source)
 }
 
 type pulseCommand func(context.Context, ...string) ([]byte, error)

@@ -183,6 +183,7 @@ type sharedAudioGeneration struct {
 	done     chan struct{}
 	testTone bool
 	route    AudioSource
+	device   string
 }
 
 // SharedAudioCapture owns one timestamped PCM source and one encoder for each
@@ -229,11 +230,21 @@ func (h *SharedAudioCapture) PreferredCodec() AudioCodec {
 }
 
 func (h *SharedAudioCapture) Acquire(ctx context.Context, testTone bool, codec AudioCodec, route AudioSource) (*AudioCapture, error) {
-	return h.AcquireWithPlayoutLead(ctx, testTone, codec, route, 0)
+	return h.acquireWithOptions(ctx, testTone, codec, route, "", 0)
+}
+
+// AcquireWithDevice acquires a shared audio stream for route and an optional
+// input device selector (such as a microphone selector).
+func (h *SharedAudioCapture) AcquireWithDevice(ctx context.Context, testTone bool, codec AudioCodec, route AudioSource, device string) (*AudioCapture, error) {
+	return h.acquireWithOptions(ctx, testTone, codec, route, device, 0)
 }
 
 // AcquireWithPlayoutLead sizes this receiver's queue using its negotiated lead.
 func (h *SharedAudioCapture) AcquireWithPlayoutLead(ctx context.Context, testTone bool, codec AudioCodec, route AudioSource, playoutLead time.Duration) (*AudioCapture, error) {
+	return h.acquireWithOptions(ctx, testTone, codec, route, "", playoutLead)
+}
+
+func (h *SharedAudioCapture) acquireWithOptions(ctx context.Context, testTone bool, codec AudioCodec, route AudioSource, device string, playoutLead time.Duration) (*AudioCapture, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -249,7 +260,7 @@ func (h *SharedAudioCapture) AcquireWithPlayoutLead(ctx context.Context, testTon
 		route = DefaultAudioSource
 	}
 	gen := h.active
-	if gen != nil && (gen.route != route || gen.testTone != testTone) {
+	if gen != nil && (gen.route != route || gen.testTone != testTone || gen.device != device) {
 		return nil, fmt.Errorf("shared audio source configuration changed")
 	}
 	var group *sharedAudioCodec
@@ -264,21 +275,25 @@ func (h *SharedAudioCapture) AcquireWithPlayoutLead(ctx context.Context, testTon
 		}
 	}
 	if gen == nil {
-		start := h.start
-		if start == nil {
+		var (
+			source *AudioCapture
+			err    error
+		)
+		// This lifetime belongs to all consumers, not to the first receiver.
+		if h.start != nil {
+			source, err = h.start(context.Background(), testTone, AudioCodecALAC, route)
+		} else {
 			if HasInProcessGStreamer() && !supportsTimestampedAudioOutput() {
 				group.close()
 				return nil, fmt.Errorf("shared audio requires GStreamer RTP/ONVIF audio timestamps")
 			}
-			start = StartAudioCaptureWithSource
+			source, err = StartAudioCaptureWithOptions(context.Background(), testTone, AudioCodecALAC, route, device)
 		}
-		// This lifetime belongs to all consumers, not to the first receiver.
-		source, err := start(context.Background(), testTone, AudioCodecALAC, route)
 		if err != nil {
 			group.close()
 			return nil, err
 		}
-		gen = &sharedAudioGeneration{source: source, codecs: make(map[AudioCodec]*sharedAudioCodec), done: make(chan struct{}), testTone: testTone, route: route}
+		gen = &sharedAudioGeneration{source: source, codecs: make(map[AudioCodec]*sharedAudioCodec), done: make(chan struct{}), testTone: testTone, route: route, device: device}
 		h.active = gen
 		go h.run(gen)
 	}
