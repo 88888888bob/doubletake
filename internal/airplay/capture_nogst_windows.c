@@ -303,12 +303,12 @@ static void dt_win_nv12_fill_black(BYTE *nv12, int w, int h) {
 
 static HRESULT dt_win_camera_open(DTWinVideo *video, const char *camera_id) {
     if (strncmp(camera_id, "dshow:", 6) == 0) {
-        HRESULT ds_hr = S_OK;
+        int32_t ds_status = S_OK;
         video->cam_is_dshow = TRUE;
         video->cam_dshow = dt_win_dshow_camera_open(camera_id + 6, video->width, video->height,
-            &video->cam_w, &video->cam_h, &video->cam_bottom_up, &ds_hr);
+            &video->cam_w, &video->cam_h, &video->cam_bottom_up, &ds_status);
         if (!video->cam_dshow) {
-            return FAILED(ds_hr) ? ds_hr : E_FAIL;
+            return FAILED((HRESULT)ds_status) ? (HRESULT)ds_status : E_FAIL;
         }
         video->cam_nv12 = malloc((size_t)(video->width * video->height * 3 / 2));
         if (!video->cam_nv12) {
