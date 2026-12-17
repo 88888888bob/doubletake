@@ -16,8 +16,16 @@ public partial class PinDialog : Window
         SubtitleText.Text = isPassword
             ? $"目标设备 {request.TargetLabel} ({request.TargetIp}) 需要访问密码才能继续投屏。"
             : $"请在 {request.TargetLabel} ({request.TargetIp}) 屏幕上查看配对 PIN 码并输入。";
+        SecretPlaceholder.Text = isPassword ? "请输入接收端访问密码" : "请输入屏幕显示的配对 PIN";
 
         Loaded += (_, _) => SecretBox.Focus();
+    }
+
+    private void OnSecretPasswordChanged(object sender, RoutedEventArgs e)
+    {
+        SecretPlaceholder.Visibility = string.IsNullOrEmpty(SecretBox.Password)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     private void OnConfirmClick(object sender, RoutedEventArgs e)

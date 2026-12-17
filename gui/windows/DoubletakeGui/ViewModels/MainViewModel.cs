@@ -81,9 +81,7 @@ public sealed class MainViewModel : ViewModelBase
         }
     }
 
-    public string DaemonToggleLabel => IsDaemonRunning
-        ? (_cli.OwnsDaemonProcess ? "停止 Daemon" : "Daemon 运行中")
-        : "启动 Daemon";
+    public string DaemonToggleLabel => IsDaemonRunning ? "停止 Daemon" : "启动 Daemon";
 
     public string DaemonStateText
     {
@@ -289,7 +287,7 @@ public sealed class MainViewModel : ViewModelBase
 
         SeedDefaultDisplays(saved.DisplaySelector);
 
-        ToggleDaemonCommand = new AsyncRelayCommand(ToggleDaemonAsync, _logger, () => !IsBusy && (!IsDaemonRunning || _cli.OwnsDaemonProcess));
+        ToggleDaemonCommand = new AsyncRelayCommand(ToggleDaemonAsync, _logger, () => !IsBusy && (IsDaemonRunning || IsFileValid));
         RefreshDisplaysCommand = new AsyncRelayCommand(RefreshDisplaysAsync, _logger, () => !IsBusy && IsFileValid);
         DiscoverDevicesCommand = new AsyncRelayCommand(DiscoverDevicesAsync, _logger, () => !IsBusy && IsFileValid);
         ConnectCommand = new AsyncRelayCommand(ConnectAsync, _logger, CanConnect);
@@ -375,17 +373,18 @@ public sealed class MainViewModel : ViewModelBase
     {
         if (IsDaemonRunning)
         {
-            if (!_cli.OwnsDaemonProcess)
-            {
-                StatusBanner = "当前 Daemon 非本 GUI 启动，请通过命令行管理。";
-                return;
-            }
-
             IsBusy = true;
             try
             {
                 StatusBanner = "正在停止 Daemon...";
-                await _cli.StopOwnedDaemonAsync(DoubletakePath);
+                var stopResult = await _cli.StopDaemonAsync(DoubletakePath);
+                if (!stopResult.Success)
+                {
+                    _logger.Warn($"停止 Daemon 失败: {stopResult.ErrorMessage}");
+                    StatusBanner = $"停止 Daemon 失败：{stopResult.ErrorMessage}";
+                    return;
+                }
+
                 IsDaemonRunning = false;
                 DaemonStateText = "已停止";
                 Streams.Clear();

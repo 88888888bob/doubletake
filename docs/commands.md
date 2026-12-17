@@ -162,6 +162,7 @@ doubletake ctl [-socket path] [-version] [-help|-h] <command> [args]
 | `mute` | `doubletake ctl mute [target]` | 静音全部活动会话或指定 `target` IP 的接收端音频 |
 | `unmute` | `doubletake ctl unmute [target]` | 取消全部活动会话或指定 `target` IP 的接收端静音 |
 | `volume` | `doubletake ctl volume TARGET [DB]` | 查询或设置指定 `TARGET` 接收端的音量（单位 dB） |
+| `shutdown` | `doubletake ctl shutdown`（别名 `stop`） | 断开全部活动会话并优雅停止正在运行的守护进程 |
 
 > 注意：`connect` 的 `-display` 和 `-device-id` 属于子命令选项，需写在位置参数 `[target]` 之前，例如：
 > `doubletake ctl connect -display secondary 192.168.1.77`

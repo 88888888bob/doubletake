@@ -412,6 +412,7 @@ type Daemon struct {
 	listener       net.Listener
 	streamWorkers  sync.WaitGroup // stream, capture, and externally detached cleanup workers
 	shuttingDown   bool
+	shutdownOnce   sync.Once
 }
 
 // New creates a new Daemon with the given configuration.
@@ -483,6 +484,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	defer releaseInstanceLock(instanceLock)
+	defer d.Shutdown()
 
 	if err := removeStaleSocket(d.cfg.SocketPath); err != nil {
 		return err
@@ -540,29 +542,32 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 // Shutdown stops any active sessions and cleans up the socket.
 func (d *Daemon) Shutdown() {
-	d.mu.Lock()
-	d.shuttingDown = true
-	discoverCancel := d.discoverCancel
-	d.discoverCancel = nil
-	listener := d.listener
-	d.listener = nil
-	cleanup := d.detachAllLocked()
-	d.mu.Unlock()
+	d.shutdownOnce.Do(func() {
+		log.Printf("[daemon] shutting down")
+		d.mu.Lock()
+		d.shuttingDown = true
+		discoverCancel := d.discoverCancel
+		d.discoverCancel = nil
+		listener := d.listener
+		d.listener = nil
+		cleanup := d.detachAllLocked()
+		d.mu.Unlock()
 
-	if discoverCancel != nil {
-		discoverCancel()
-	}
-	if listener != nil {
-		_ = listener.Close()
-	}
-	cleanup.run()
+		if discoverCancel != nil {
+			discoverCancel()
+		}
+		if listener != nil {
+			_ = listener.Close()
+		}
+		cleanup.run()
 
-	// Network handshakes, capture callbacks, and a concurrent control request's
-	// detached cleanup may still be unwinding. Do not let them run into the next
-	// test or process lifecycle.
-	d.audioCapture.Close()
-	d.streamWorkers.Wait()
-	os.Remove(d.cfg.SocketPath)
+		// Network handshakes, capture callbacks, and a concurrent control request's
+		// detached cleanup may still be unwinding. Do not let them run into the next
+		// test or process lifecycle.
+		d.audioCapture.Close()
+		d.streamWorkers.Wait()
+		os.Remove(d.cfg.SocketPath)
+	})
 }
 
 // backgroundDiscover continuously browses mDNS for AirPlay devices.
@@ -651,7 +656,11 @@ func (d *Daemon) handleConn(conn net.Conn) {
 	}
 
 	resp := d.handleRequest(req)
-	enc.Encode(resp)
+	_ = enc.Encode(resp)
+	if (req.Cmd == "shutdown" || req.Cmd == "stop") && resp.OK {
+		_ = conn.Close()
+		d.Shutdown()
+	}
 }
 
 func (d *Daemon) handleRequest(req Request) Response {
@@ -674,6 +683,9 @@ func (d *Daemon) handleRequest(req Request) Response {
 		return d.handleSetMute(req, false)
 	case "volume":
 		return d.handleVolume(req)
+	case "shutdown", "stop":
+		log.Printf("[daemon] shutdown requested via control socket (cmd=%s)", req.Cmd)
+		return Response{OK: true, State: StateIdle}
 	default:
 		return Response{OK: false, Error: "unknown command: " + req.Cmd}
 	}

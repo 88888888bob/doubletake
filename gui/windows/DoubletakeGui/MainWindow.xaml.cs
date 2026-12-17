@@ -84,6 +84,9 @@ public partial class MainWindow : Window
         if (sender is System.Windows.Controls.PasswordBox box)
         {
             _viewModel.ConnectCredential = box.Password;
+            ConnectPasswordPlaceholder.Visibility = string.IsNullOrEmpty(box.Password)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
         }
     }
 

@@ -95,6 +95,11 @@ func (c *Client) UnmuteTarget(target string) (*daemon.Response, error) {
 	return c.send(daemon.Request{Cmd: "unmute", Target: target})
 }
 
+// Shutdown stops the running daemon gracefully.
+func (c *Client) Shutdown() (*daemon.Response, error) {
+	return c.send(daemon.Request{Cmd: "shutdown"})
+}
+
 func (c *Client) send(req daemon.Request) (*daemon.Response, error) {
 	conn, err := net.DialTimeout("unix", c.SocketPath, 5*time.Second)
 	if err != nil {

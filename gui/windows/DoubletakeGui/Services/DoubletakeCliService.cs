@@ -227,6 +227,9 @@ public sealed class DoubletakeCliService : IDisposable
         }
     }
 
+    public Task<CliResult<DaemonResponse>> ShutdownDaemonAsync(string exePath, CancellationToken ct = default)
+        => RunCtlAsync(exePath, ["ctl", "shutdown"], logSuccess: true, ct: ct);
+
     public async Task StopOwnedDaemonAsync(string exePath)
     {
         await _daemonLock.WaitAsync();
@@ -240,38 +243,222 @@ public sealed class DoubletakeCliService : IDisposable
                 return;
             }
 
-            if (File.Exists(exePath))
-            {
-                try
-                {
-                    await DisconnectAsync(exePath, null, CancellationToken.None);
-                }
-                catch (Exception ex)
-                {
-                    _logger.Warn($"停止 daemon 前断开投屏失败: {ex.Message}");
-                }
-            }
-
-            if (!process.HasExited)
-            {
-                _logger.Info($"正在终止由 GUI 启动的 daemon 进程: pid={process.Id}");
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                    await process.WaitForExitAsync();
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error($"终止 daemon 进程失败: pid={process.Id}", ex);
-                }
-            }
-
+            await StopOwnedProcessInternalAsync(exePath, process, CancellationToken.None);
             process.Dispose();
         }
         finally
         {
             _daemonLock.Release();
         }
+    }
+
+    public async Task<CliResult<DaemonResponse>> StopDaemonAsync(
+        string exePath,
+        bool allowExternalProcessKill = true,
+        CancellationToken ct = default)
+    {
+        await _daemonLock.WaitAsync(ct);
+        try
+        {
+            var owned = _ownedDaemonProcess;
+            if (owned is not null)
+            {
+                _ownedDaemonProcess = null;
+                var stopped = await StopOwnedProcessInternalAsync(exePath, owned, ct);
+                owned.Dispose();
+                return stopped
+                    ? new CliResult<DaemonResponse> { Success = true, ExitCode = 0 }
+                    : new CliResult<DaemonResponse>
+                    {
+                        Success = false,
+                        ExitCode = -1,
+                        ErrorMessage = "无法停止由本 GUI 启动的 doubletake daemon"
+                    };
+            }
+
+            if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            {
+                return new CliResult<DaemonResponse>
+                {
+                    Success = false,
+                    ExitCode = -1,
+                    ErrorMessage = $"未找到 doubletake.exe: {exePath}"
+                };
+            }
+
+            _logger.Info("尝试通过 ctl shutdown 优雅结束运行中的 doubletake daemon...");
+            var shutdownResult = await ShutdownDaemonAsync(exePath, ct);
+            if (shutdownResult.Success)
+            {
+                if (await WaitForDaemonStoppedAsync(exePath, TimeSpan.FromSeconds(3), ct))
+                {
+                    _logger.Info("已通过 ctl shutdown 成功结束 doubletake daemon。");
+                    return shutdownResult;
+                }
+                _logger.Warn("ctl shutdown 已返回成功，但 daemon 控制端仍在响应，准备进一步清理。");
+            }
+            else
+            {
+                _logger.Warn($"ctl shutdown 未能停止 daemon: {shutdownResult.ErrorMessage}");
+            }
+
+            if (!allowExternalProcessKill)
+            {
+                return shutdownResult;
+            }
+
+            try
+            {
+                await DisconnectAsync(exePath, null, ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"终止外部 daemon 前断开投屏失败: {ex.Message}");
+            }
+
+            var killedCount = TerminateMatchingDaemonProcesses(exePath);
+            if (await WaitForDaemonStoppedAsync(exePath, TimeSpan.FromSeconds(3), ct))
+            {
+                _logger.Info($"已结束外部 doubletake daemon（终止匹配进程数: {killedCount}）。");
+                return new CliResult<DaemonResponse> { Success = true, ExitCode = 0 };
+            }
+
+            var finalProbe = await GetStatusAsync(exePath, ct);
+            if (!finalProbe.Success)
+            {
+                return new CliResult<DaemonResponse> { Success = true, ExitCode = 0 };
+            }
+
+            return new CliResult<DaemonResponse>
+            {
+                Success = false,
+                ExitCode = -1,
+                ErrorMessage = "无法停止运行中的 doubletake daemon（可能权限不足或存在多路径实例），请通过命令行或任务管理器结束。"
+            };
+        }
+        finally
+        {
+            _daemonLock.Release();
+        }
+    }
+
+    private async Task<bool> StopOwnedProcessInternalAsync(string exePath, Process process, CancellationToken ct)
+    {
+        if (process.HasExited)
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
+        {
+            var shutdownResult = await ShutdownDaemonAsync(exePath, ct);
+            if (shutdownResult.Success)
+            {
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                waitCts.CancelAfter(TimeSpan.FromSeconds(3));
+                try
+                {
+                    await process.WaitForExitAsync(waitCts.Token);
+                    _logger.Info($"由 GUI 启动的 daemon 已优雅退出: pid={process.Id}");
+                    return true;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    _logger.Warn($"等待 daemon 优雅退出超时，准备强制终止: pid={process.Id}");
+                }
+            }
+
+            try
+            {
+                await DisconnectAsync(exePath, null, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"停止 daemon 前断开投屏失败: {ex.Message}");
+            }
+        }
+
+        if (!process.HasExited)
+        {
+            _logger.Info($"正在终止由 GUI 启动的 daemon 进程: pid={process.Id}");
+            try
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error($"终止 daemon 进程失败: pid={process.Id}", ex);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private async Task<bool> WaitForDaemonStoppedAsync(string exePath, TimeSpan timeout, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            var probe = await GetStatusAsync(exePath, ct);
+            if (!probe.Success)
+            {
+                return true;
+            }
+            await Task.Delay(200, ct);
+        }
+        return false;
+    }
+
+    private int TerminateMatchingDaemonProcesses(string exePath)
+    {
+        var killed = 0;
+        var expectedFullPath = Path.GetFullPath(exePath);
+        var processName = Path.GetFileNameWithoutExtension(exePath);
+
+        foreach (var proc in Process.GetProcessesByName(processName))
+        {
+            using (proc)
+            {
+                if (proc.Id == Environment.ProcessId)
+                {
+                    continue;
+                }
+
+                string? modulePath = null;
+                try
+                {
+                    modulePath = proc.MainModule?.FileName;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"无法读取进程路径 (pid={proc.Id}): {ex.Message}");
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(modulePath) ||
+                    !string.Equals(Path.GetFullPath(modulePath), expectedFullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    _logger.Info($"正在结束外部 doubletake 进程: pid={proc.Id}, path={modulePath}");
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(3000);
+                    killed++;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error($"结束外部 doubletake 进程失败: pid={proc.Id}", ex);
+                }
+            }
+        }
+
+        return killed;
     }
 
     public Task<CliResult<DaemonResponse>> GetStatusAsync(string exePath, CancellationToken ct = default)

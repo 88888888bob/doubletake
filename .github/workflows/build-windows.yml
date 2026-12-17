@@ -105,22 +105,29 @@ jobs:
           Copy-Item dist-gui/DoubletakeGui.exe dist/
           Copy-Item gui/windows/DoubletakeGui/README.md dist/GUI-README.md
 
-      - name: Package Windows ZIP
+      - name: Verify dist files
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist-pkg -Force | Out-Null
-          $zipPath = 'dist-pkg/doubletake-windows-x86_64.zip'
-          Compress-Archive -Path 'dist/*' -DestinationPath $zipPath -Force
-          if (-not (Test-Path $zipPath)) {
-            throw "ZIP package not found: $zipPath"
+          $required = @(
+            'doubletake.exe',
+            'DoubletakeGui.exe',
+            'libfdk-aac-2.dll',
+            'LICENSE',
+            'COPYING.GPL',
+            'GUI-README.md'
+          )
+          foreach ($name in $required) {
+            $file = Join-Path 'dist' $name
+            if (-not (Test-Path $file -PathType Leaf)) {
+              throw "Missing required artifact file: $file"
+            }
+            $item = Get-Item $file
+            $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+            Write-Host "Verified $($item.Name) ($($item.Length) bytes), SHA256=$hash"
           }
-          $item = Get-Item $zipPath
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash
-          Write-Host "Packaged $($item.Name) ($($item.Length) bytes), SHA256=$hash"
 
       - uses: actions/upload-artifact@v7
         with:
           name: doubletake-windows-x86_64
-          path: dist-pkg/doubletake-windows-x86_64.zip
-          compression-level: 0
+          path: dist/
           if-no-files-found: error

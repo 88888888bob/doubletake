@@ -134,6 +134,8 @@ func Run(name string, argv []string) int {
 			db = &value
 		}
 		resp, err = client.Volume(args[1], db)
+	case "shutdown", "stop":
+		resp, err = client.Shutdown()
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
 		usage(name)
@@ -156,5 +158,5 @@ func Run(name string, argv []string) int {
 }
 
 func usage(name string) {
-	fmt.Fprintf(os.Stderr, "Usage: %s [-socket path] <command> [args]\n\nCommands:\n  status                              Show daemon state and all active streams\n  discover                            Discover AirPlay devices on the network\n  devices                             List cached discovered devices\n  displays                            List active local displays\n  connect [flags] [target] [PIN]       Start streaming (flags: -display, -device-id)\n  play SOURCE [target]                 Play media from a file or HTTP(S) URL\n  pin <PIN-or-password>                Submit pairing credentials for a waiting device\n  disconnect [target]                  Stop streaming (all streams, or only the given IP)\n  mute [target]                        Mute receiver audio (all streams, or only the given IP)\n  unmute [target]                      Unmute receiver audio (all streams, or only the given IP)\n  volume TARGET [DB]                   Get or set the receiver playback level in dB\n\nFlags:\n  -socket path                        Override daemon socket path (default: %s)\n  -version                            Show version and exit\n  -help, -h                           Show command-line help\n", name, daemon.DefaultSocketPath())
+	fmt.Fprintf(os.Stderr, "Usage: %s [-socket path] <command> [args]\n\nCommands:\n  status                              Show daemon state and all active streams\n  discover                            Discover AirPlay devices on the network\n  devices                             List cached discovered devices\n  displays                            List active local displays\n  connect [flags] [target] [PIN]       Start streaming (flags: -display, -device-id)\n  play SOURCE [target]                 Play media from a file or HTTP(S) URL\n  pin <PIN-or-password>                Submit pairing credentials for a waiting device\n  disconnect [target]                  Stop streaming (all streams, or only the given IP)\n  mute [target]                        Mute receiver audio (all streams, or only the given IP)\n  unmute [target]                      Unmute receiver audio (all streams, or only the given IP)\n  volume TARGET [DB]                   Get or set the receiver playback level in dB\n  shutdown                            Stop the running daemon gracefully\n\nFlags:\n  -socket path                        Override daemon socket path (default: %s)\n  -version                            Show version and exit\n  -help, -h                           Show command-line help\n", name, daemon.DefaultSocketPath())
 }

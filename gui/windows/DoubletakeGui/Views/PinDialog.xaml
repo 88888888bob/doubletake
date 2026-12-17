@@ -29,13 +29,23 @@
                    Foreground="#475569"
                    TextWrapping="Wrap" />
 
-        <PasswordBox x:Name="SecretBox"
-                     Grid.Row="2"
-                     Height="34"
-                     VerticalAlignment="Top"
-                     VerticalContentAlignment="Center"
-                     Padding="8,0"
-                     FontSize="14" />
+        <Grid Grid.Row="2" VerticalAlignment="Top">
+            <PasswordBox x:Name="SecretBox"
+                         Height="34"
+                         VerticalContentAlignment="Center"
+                         Padding="8,0"
+                         FontSize="14"
+                         PasswordChanged="OnSecretPasswordChanged"
+                         ToolTip="输入接收端访问密码或屏幕显示的配对 PIN" />
+            <TextBlock x:Name="SecretPlaceholder"
+                       Text="请输入密码或配对 PIN"
+                       Foreground="#94A3B8"
+                       FontSize="13"
+                       Margin="10,0,8,0"
+                       VerticalAlignment="Center"
+                       IsHitTestVisible="False"
+                       TextTrimming="CharacterEllipsis" />
+        </Grid>
 
         <StackPanel Grid.Row="3"
                     Orientation="Horizontal"
