@@ -28,6 +28,7 @@ import kotlin.math.abs
 class CameraVideoEncoder(
     private val context: Context,
     initialCameraId: String,
+    initialUserRotationDegrees: Int = 0,
     width: Int,
     height: Int,
     fps: Int,
@@ -57,6 +58,8 @@ class CameraVideoEncoder(
 
     @Volatile
     private var currentCameraId: String = initialCameraId
+    @Volatile
+    private var currentUserRotationDegrees: Int = ((initialUserRotationDegrees % 360) + 360) % 360
     @Volatile
     private var codec: MediaCodec? = null
     @Volatile
@@ -109,7 +112,9 @@ class CameraVideoEncoder(
                         onError(err)
                     }
                 },
-            )
+            ).apply {
+                updateUserRotation(currentUserRotationDegrees)
+            }
             val st = renderer.startAndCreateSurfaceTexture(width, height)
             glRenderer = renderer
             cameraSurfaceTexture = st
@@ -148,6 +153,13 @@ class CameraVideoEncoder(
             closeCameraOnly()
             openCameraInternal(newCameraId)
         }
+    }
+
+    fun updateUserRotation(degrees: Int) {
+        val normalized = ((degrees % 360) + 360) % 360
+        currentUserRotationDegrees = normalized
+        glRenderer?.updateUserRotation(normalized)
+        Log.i(TAG, "updated camera user rotation to ${normalized}°")
     }
 
     fun updateBitrateKbps(kbps: Int) {

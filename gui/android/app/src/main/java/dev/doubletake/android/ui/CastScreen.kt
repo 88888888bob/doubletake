@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,6 +33,8 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RotateLeft
+import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Star
@@ -69,6 +70,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,6 +103,8 @@ fun CastScreen(
     onRequestCameraPermission: () -> Unit,
     onToggleCameraPreview: () -> Unit,
     onToggleCameraPreviewMirrored: () -> Unit,
+    onRotateCameraLeft: () -> Unit,
+    onRotateCameraRight: () -> Unit,
     onStartCast: () -> Unit,
     onStopCast: () -> Unit,
     onReopenCredential: () -> Unit,
@@ -159,6 +163,8 @@ fun CastScreen(
                 onRequestCameraPermission = onRequestCameraPermission,
                 onTogglePreview = onToggleCameraPreview,
                 onToggleMirrored = onToggleCameraPreviewMirrored,
+                onRotateLeft = onRotateCameraLeft,
+                onRotateRight = onRotateCameraRight,
                 onSwitchCamera = onSwitchNextCamera,
             )
         }
@@ -337,6 +343,7 @@ private fun StatBadge(text: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CameraLocalPreviewCard(
     state: MainUiState,
@@ -349,6 +356,8 @@ private fun CameraLocalPreviewCard(
     onRequestCameraPermission: () -> Unit,
     onTogglePreview: () -> Unit,
     onToggleMirrored: () -> Unit,
+    onRotateLeft: () -> Unit,
+    onRotateRight: () -> Unit,
     onSwitchCamera: () -> Unit,
 ) {
     val selectedCamera = state.cameras.firstOrNull { it.id == state.options.cameraId }
@@ -361,6 +370,8 @@ private fun CameraLocalPreviewCard(
 
     var availableTextureView by remember { mutableStateOf<TextureView?>(null) }
     var surfaceAvailableCount by remember { mutableStateOf(0) }
+    val latestMirrored by rememberUpdatedState(state.isCameraPreviewMirrored)
+    val latestRotationDeg by rememberUpdatedState(state.options.cameraRotationDegrees)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -385,13 +396,22 @@ private fun CameraLocalPreviewCard(
             cameraLabel = selectedCamera.label,
             textureView = tv,
             mirrored = state.isCameraPreviewMirrored,
+            userRotationDegrees = state.options.cameraRotationDegrees,
         )
     }
 
-    LaunchedEffect(state.isCameraPreviewMirrored, previewActive) {
+    LaunchedEffect(
+        state.isCameraPreviewMirrored,
+        state.options.cameraRotationDegrees,
+        previewActive,
+    ) {
         val tv = availableTextureView
         if (shouldRunPreview && previewActive && tv != null && tv.isAvailable) {
-            localPreview.updateTransform(tv, state.isCameraPreviewMirrored)
+            localPreview.updateTransform(
+                textureView = tv,
+                mirrored = state.isCameraPreviewMirrored,
+                userRotationDegrees = state.options.cameraRotationDegrees,
+            )
         }
     }
 
@@ -403,6 +423,7 @@ private fun CameraLocalPreviewCard(
         !isAppResumed -> "页面已暂停，已释放本地预览"
         else -> previewStatusText
     }
+    val rotationDeg = state.options.cameraRotationDegrees
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -424,13 +445,32 @@ private fun CameraLocalPreviewCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
+                if (rotationDeg != 0) {
+                    StatBadge("已旋转 ${rotationDeg}°")
+                }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                OutlinedButton(
+                    onClick = onRotateLeft,
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(Icons.Default.RotateLeft, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("逆时针")
+                }
+                OutlinedButton(
+                    onClick = onRotateRight,
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(Icons.Default.RotateRight, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("顺时针")
+                }
                 FilterChip(
                     selected = state.isCameraPreviewMirrored,
                     onClick = onToggleMirrored,
@@ -465,7 +505,7 @@ private fun CameraLocalPreviewCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
+                    .height(240.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFF0F172A)),
                 contentAlignment = Alignment.Center,
@@ -490,7 +530,11 @@ private fun CameraLocalPreviewCard(
                                         width: Int,
                                         height: Int,
                                     ) {
-                                        localPreview.updateTransform(this@apply, state.isCameraPreviewMirrored)
+                                        localPreview.updateTransform(
+                                            textureView = this@apply,
+                                            mirrored = latestMirrored,
+                                            userRotationDegrees = latestRotationDeg,
+                                        )
                                     }
 
                                     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {

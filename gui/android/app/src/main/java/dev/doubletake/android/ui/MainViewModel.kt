@@ -291,6 +291,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateCameraId(nextCam.id)
     }
 
+    fun rotateCameraClockwise() {
+        rotateCameraBy(90)
+    }
+
+    fun rotateCameraCounterClockwise() {
+        rotateCameraBy(270)
+    }
+
+    private fun rotateCameraBy(deltaDegrees: Int) {
+        var updatedDegrees = 0
+        _uiState.update { state ->
+            updatedDegrees = ((state.options.cameraRotationDegrees + deltaDegrees) % 360 + 360) % 360
+            val next = state.copy(
+                options = state.options.copy(cameraRotationDegrees = updatedDegrees),
+            )
+            persist(next)
+            next
+        }
+        val state = _uiState.value
+        if (state.mirrorState != MirrorState.IDLE &&
+            state.mirrorState != MirrorState.ERROR &&
+            state.options.videoSourceMode == VideoSourceMode.CAMERA &&
+            MirrorForegroundService.isRunning
+        ) {
+            val app = getApplication<Application>()
+            app.startService(MirrorForegroundService.createRotateCameraIntent(app, updatedDegrees))
+        }
+    }
+
     fun updateAudioSourceMode(mode: AudioSourceMode) {
         _uiState.update { state ->
             val resolved = if (state.options.videoSourceMode == VideoSourceMode.CAMERA && mode == AudioSourceMode.SYSTEM) {

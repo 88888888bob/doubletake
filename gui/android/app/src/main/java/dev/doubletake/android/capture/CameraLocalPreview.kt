@@ -32,8 +32,8 @@ class CameraLocalPreview(
 ) {
     companion object {
         private const val TAG = "CameraLocalPreview"
-        private const val MAX_PREVIEW_LONG_SIDE = 1280
-        private const val MAX_PREVIEW_SHORT_SIDE = 720
+        private const val MAX_PREVIEW_LONG_SIDE = 1920
+        private const val MAX_PREVIEW_SHORT_SIDE = 1080
     }
 
     private val appContext = context.applicationContext
@@ -67,6 +67,7 @@ class CameraLocalPreview(
         cameraLabel: String,
         textureView: TextureView,
         mirrored: Boolean,
+        userRotationDegrees: Int = 0,
     ) {
         val surfaceTexture = textureView.surfaceTexture ?: return
         val viewWidth = textureView.width
@@ -106,12 +107,12 @@ class CameraLocalPreview(
                 previewSize = chosen
                 surfaceTexture.setDefaultBufferSize(chosen.width, chosen.height)
 
-                applyTransformOnMain(textureView, viewWidth, viewHeight, mirrored)
+                applyTransformOnMain(textureView, mirrored, userRotationDegrees)
 
                 Log.i(
                     TAG,
                     "opening local preview camera=$cameraId size=${chosen.width}x${chosen.height} " +
-                        "sensorOrient=$sensorOrientation front=$isFrontCamera",
+                        "sensorOrient=$sensorOrientation front=$isFrontCamera userRot=$userRotationDegrees",
                 )
 
                 cameraManager.openCamera(
@@ -123,7 +124,15 @@ class CameraLocalPreview(
                                 return
                             }
                             cameraDevice = camera
-                            createPreviewSession(camera, surfaceTexture, textureView, mirrored, currentGen, handler)
+                            createPreviewSession(
+                                camera = camera,
+                                surfaceTexture = surfaceTexture,
+                                textureView = textureView,
+                                mirrored = mirrored,
+                                userRotationDegrees = userRotationDegrees,
+                                expectedGen = currentGen,
+                                handler = handler,
+                            )
                         }
 
                         override fun onDisconnected(camera: CameraDevice) {
@@ -159,9 +168,13 @@ class CameraLocalPreview(
         }
     }
 
-    fun updateTransform(textureView: TextureView, mirrored: Boolean) {
+    fun updateTransform(
+        textureView: TextureView,
+        mirrored: Boolean,
+        userRotationDegrees: Int = 0,
+    ) {
         if (textureView.width <= 0 || textureView.height <= 0) return
-        applyTransformOnMain(textureView, textureView.width, textureView.height, mirrored)
+        applyTransformOnMain(textureView, mirrored, userRotationDegrees)
     }
 
     fun stopBlocking() {
@@ -200,6 +213,7 @@ class CameraLocalPreview(
         surfaceTexture: SurfaceTexture,
         textureView: TextureView,
         mirrored: Boolean,
+        userRotationDegrees: Int,
         expectedGen: Int,
         handler: Handler,
     ) {
@@ -221,7 +235,7 @@ class CameraLocalPreview(
                         set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                     }.build()
                     session.setRepeatingRequest(req, null, handler)
-                    applyTransformOnMain(textureView, textureView.width, textureView.height, mirrored)
+                    applyTransformOnMain(textureView, mirrored, userRotationDegrees)
                     notifyStatus(
                         true,
                         "预览中: $activeCameraLabel (${previewSize.width}×${previewSize.height})",
@@ -268,43 +282,52 @@ class CameraLocalPreview(
 
     private fun applyTransformOnMain(
         textureView: TextureView,
-        viewWidth: Int,
-        viewHeight: Int,
         mirrored: Boolean,
+        userRotationDegrees: Int,
     ) {
-        if (viewWidth <= 0 || viewHeight <= 0) return
-        val displayRotation = getDisplayRotation(textureView)
-        val sensorSwaps = sensorOrientation == 90 || sensorOrientation == 270
-        val naturalW = if (sensorSwaps) previewSize.height.toFloat() else previewSize.width.toFloat()
-        val naturalH = if (sensorSwaps) previewSize.width.toFloat() else previewSize.height.toFloat()
-        val windowSwaps = displayRotation == Surface.ROTATION_90 || displayRotation == Surface.ROTATION_270
-        val contentW = if (windowSwaps) naturalH else naturalW
-        val contentH = if (windowSwaps) naturalW else naturalH
-
-        val matrix = Matrix()
-        val centerX = viewWidth / 2f
-        val centerY = viewHeight / 2f
-
-        // Fit content aspect ratio cleanly inside the TextureView bounds without stretching.
-        val scale = minOf(viewWidth / contentW.coerceAtLeast(1f), viewHeight / contentH.coerceAtLeast(1f))
-        val targetW = contentW * scale
-        val targetH = contentH * scale
-        matrix.postScale(targetW / viewWidth.toFloat(), targetH / viewHeight.toFloat(), centerX, centerY)
-
-        when (displayRotation) {
-            Surface.ROTATION_90 -> matrix.postRotate(-90f, centerX, centerY)
-            Surface.ROTATION_270 -> matrix.postRotate(90f, centerX, centerY)
-            Surface.ROTATION_180 -> matrix.postRotate(180f, centerX, centerY)
-        }
-
-        if (mirrored) {
-            matrix.postScale(-1f, 1f, centerX, centerY)
-        }
-
         mainHandler.post {
-            if (!stopping.get()) {
-                textureView.setTransform(matrix)
+            if (stopping.get()) return@post
+            val viewWidth = textureView.width
+            val viewHeight = textureView.height
+            if (viewWidth <= 0 || viewHeight <= 0) return@post
+
+            val displayRotation = getDisplayRotation(textureView)
+            val sensorSwaps = sensorOrientation == 90 || sensorOrientation == 270
+            val naturalW = (if (sensorSwaps) previewSize.height else previewSize.width).toFloat()
+            val naturalH = (if (sensorSwaps) previewSize.width else previewSize.height).toFloat()
+
+            // SurfaceTexture aligns frames to portrait (ROTATION_0). Compensate current window
+            // rotation plus user manual rotation in clockwise View coordinates.
+            val windowCompDeg = when (displayRotation) {
+                Surface.ROTATION_90 -> 270
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 90
+                else -> 0
             }
+            val normalizedUserDeg = ((userRotationDegrees % 360) + 360) % 360
+            val totalRotateDeg = (windowCompDeg + normalizedUserDeg) % 360
+
+            val swapsAfterRotate = totalRotateDeg == 90 || totalRotateDeg == 270
+            val rotW = if (swapsAfterRotate) naturalH else naturalW
+            val rotH = if (swapsAfterRotate) naturalW else naturalH
+            val fitScale = minOf(
+                viewWidth.toFloat() / rotW.coerceAtLeast(1f),
+                viewHeight.toFloat() / rotH.coerceAtLeast(1f),
+            )
+
+            val cx = viewWidth / 2f
+            val cy = viewHeight / 2f
+            val matrix = Matrix()
+            // 1) Undo TextureView's implicit stretch so logical pixels match natural aspect ratio.
+            matrix.postScale(naturalW / viewWidth.toFloat(), naturalH / viewHeight.toFloat(), cx, cy)
+            // 2) Apply clockwise rotation around center without skew.
+            if (totalRotateDeg != 0) {
+                matrix.postRotate(totalRotateDeg.toFloat(), cx, cy)
+            }
+            // 3) Fit-center inside TextureView and optionally mirror horizontally.
+            matrix.postScale(if (mirrored) -fitScale else fitScale, fitScale, cx, cy)
+
+            textureView.setTransform(matrix)
         }
     }
 
@@ -324,12 +347,14 @@ class CameraLocalPreview(
                 minOf(it.width, it.height) <= MAX_PREVIEW_SHORT_SIDE
         }.ifEmpty { sizes.toList() }
 
+        // Strongly prefer 16:9 / 4:3 rectangular sizes over square (1:1), targeting ~1280x720.
         return bounded.minByOrNull { s ->
             val longSide = maxOf(s.width, s.height)
             val shortSide = minOf(s.width, s.height)
-            val aspectDiff = abs((longSide.toDouble() / shortSide.coerceAtLeast(1)) - (16.0 / 9.0))
+            val aspect = longSide.toDouble() / shortSide.coerceAtLeast(1)
+            val aspectDiff = abs(aspect - (16.0 / 9.0))
             val areaDiff = abs(longSide * shortSide - 1280 * 720)
-            (aspectDiff * 1_000_000.0).toLong() + areaDiff.toLong()
+            (aspectDiff * 10_000_000.0).toLong() + areaDiff.toLong()
         } ?: Size(1280, 720)
     }
 

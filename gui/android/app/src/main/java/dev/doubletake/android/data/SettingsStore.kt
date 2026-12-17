@@ -28,6 +28,7 @@ class SettingsStore(context: Context) {
 
         private const val KEY_VIDEO_MODE = "video_source_mode"
         private const val KEY_CAMERA_ID = "camera_id"
+        private const val KEY_CAMERA_ROTATION = "camera_rotation_degrees"
         private const val KEY_AUDIO_MODE = "audio_source_mode"
         private const val KEY_RESOLUTION_PRESET = "resolution_preset"
         private const val KEY_CUSTOM_WIDTH = "custom_width"
@@ -52,6 +53,7 @@ class SettingsStore(context: Context) {
             val options = MirrorOptions(
                 videoSourceMode = VideoSourceMode.fromWire(prefs.getString(KEY_VIDEO_MODE, null)),
                 cameraId = prefs.getString(KEY_CAMERA_ID, "") ?: "",
+                cameraRotationDegrees = ((prefs.getInt(KEY_CAMERA_ROTATION, 0) % 360) + 360) % 360,
                 audioSourceMode = AudioSourceMode.fromWire(prefs.getString(KEY_AUDIO_MODE, null)),
                 resolutionPreset = ResolutionPreset.fromWire(prefs.getString(KEY_RESOLUTION_PRESET, null)),
                 customWidth = prefs.getInt(KEY_CUSTOM_WIDTH, 1920).coerceIn(320, 3840),
@@ -105,6 +107,7 @@ class SettingsStore(context: Context) {
             prefs.edit()
                 .putString(KEY_VIDEO_MODE, settings.options.videoSourceMode.wireValue)
                 .putString(KEY_CAMERA_ID, settings.options.cameraId)
+                .putInt(KEY_CAMERA_ROTATION, ((settings.options.cameraRotationDegrees % 360) + 360) % 360)
                 .putString(KEY_AUDIO_MODE, settings.options.audioSourceMode.wireValue)
                 .putString(KEY_RESOLUTION_PRESET, settings.options.resolutionPreset.wireValue)
                 .putInt(KEY_CUSTOM_WIDTH, settings.options.customWidth)

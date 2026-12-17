@@ -87,6 +87,7 @@ enum class MirrorState(val displayName: String) {
 data class MirrorOptions(
     val videoSourceMode: VideoSourceMode = VideoSourceMode.SCREEN,
     val cameraId: String = "",
+    val cameraRotationDegrees: Int = 0,
     val audioSourceMode: AudioSourceMode = AudioSourceMode.SYSTEM,
     val resolutionPreset: ResolutionPreset = ResolutionPreset.MAX,
     val customWidth: Int = 1920,

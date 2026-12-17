@@ -50,6 +50,7 @@ class MirrorForegroundService : Service() {
         const val ACTION_START = "dev.doubletake.android.action.START_MIRROR"
         const val ACTION_STOP = "dev.doubletake.android.action.STOP_MIRROR"
         const val ACTION_SWITCH_CAMERA = "dev.doubletake.android.action.SWITCH_CAMERA"
+        const val ACTION_ROTATE_CAMERA = "dev.doubletake.android.action.ROTATE_CAMERA"
 
         @Volatile
         var isRunning: Boolean = false
@@ -60,6 +61,7 @@ class MirrorForegroundService : Service() {
         private const val EXTRA_CONFIG_JSON = "config_json"
         private const val EXTRA_VIDEO_SOURCE_MODE = "video_source_mode"
         private const val EXTRA_CAMERA_ID = "camera_id"
+        private const val EXTRA_CAMERA_ROTATION = "camera_rotation"
         private const val EXTRA_AUDIO_SOURCE_MODE = "audio_source_mode"
         private const val EXTRA_RECEIVER_NAME = "receiver_name"
 
@@ -95,6 +97,7 @@ class MirrorForegroundService : Service() {
                 putExtra(EXTRA_CONFIG_JSON, buildConnectConfigJson(receiver, camOpts, volumeDb))
                 putExtra(EXTRA_VIDEO_SOURCE_MODE, VideoSourceMode.CAMERA.wireValue)
                 putExtra(EXTRA_CAMERA_ID, camOpts.cameraId)
+                putExtra(EXTRA_CAMERA_ROTATION, camOpts.cameraRotationDegrees)
                 putExtra(EXTRA_AUDIO_SOURCE_MODE, camOpts.effectiveAudioSourceMode.wireValue)
                 putExtra(EXTRA_RECEIVER_NAME, receiver.name.ifBlank { receiver.host })
             }
@@ -104,6 +107,13 @@ class MirrorForegroundService : Service() {
             return Intent(context, MirrorForegroundService::class.java).apply {
                 action = ACTION_SWITCH_CAMERA
                 putExtra(EXTRA_CAMERA_ID, cameraId)
+            }
+        }
+
+        fun createRotateCameraIntent(context: Context, rotationDegrees: Int): Intent {
+            return Intent(context, MirrorForegroundService::class.java).apply {
+                action = ACTION_ROTATE_CAMERA
+                putExtra(EXTRA_CAMERA_ROTATION, rotationDegrees)
             }
         }
 
@@ -126,6 +136,7 @@ class MirrorForegroundService : Service() {
 
     private var videoMode: VideoSourceMode = VideoSourceMode.SCREEN
     private var cameraId: String = ""
+    private var cameraRotationDegrees: Int = 0
     private var audioMode: AudioSourceMode = AudioSourceMode.SYSTEM
     private var receiverName = "AirPlay Receiver"
 
@@ -159,10 +170,18 @@ class MirrorForegroundService : Service() {
                 }
                 return START_NOT_STICKY
             }
+            ACTION_ROTATE_CAMERA -> {
+                val deg = ((intent.getIntExtra(EXTRA_CAMERA_ROTATION, 0) % 360) + 360) % 360
+                cameraRotationDegrees = deg
+                cameraEncoder?.updateUserRotation(deg)
+                GoCoreBridge.appendLog("[ANDROID] rotated camera stream to ${deg}°")
+                return START_NOT_STICKY
+            }
             ACTION_START -> {
                 receiverName = intent.getStringExtra(EXTRA_RECEIVER_NAME) ?: "AirPlay Receiver"
                 videoMode = VideoSourceMode.fromWire(intent.getStringExtra(EXTRA_VIDEO_SOURCE_MODE))
                 cameraId = intent.getStringExtra(EXTRA_CAMERA_ID).orEmpty()
+                cameraRotationDegrees = ((intent.getIntExtra(EXTRA_CAMERA_ROTATION, 0) % 360) + 360) % 360
                 audioMode = AudioSourceMode.fromWire(intent.getStringExtra(EXTRA_AUDIO_SOURCE_MODE))
 
                 val configJson = intent.getStringExtra(EXTRA_CONFIG_JSON)
@@ -346,6 +365,7 @@ class MirrorForegroundService : Service() {
             val encoder = CameraVideoEncoder(
                 context = applicationContext,
                 initialCameraId = cameraId,
+                initialUserRotationDegrees = cameraRotationDegrees,
                 width = targetW,
                 height = targetH,
                 fps = req.fps,

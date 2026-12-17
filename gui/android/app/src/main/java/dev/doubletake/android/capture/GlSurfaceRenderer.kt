@@ -104,6 +104,8 @@ class GlSurfaceRenderer(
     private var isFrontCamera: Boolean = false
     @Volatile
     private var displayRotationDegrees: Int = 0
+    @Volatile
+    private var userRotationDegrees: Int = 0
 
     fun startAndCreateSurfaceTexture(defaultBufW: Int, defaultBufH: Int): SurfaceTexture {
         val thread = HandlerThread("doubletake-gl").apply { start() }
@@ -169,6 +171,10 @@ class GlSurfaceRenderer(
 
     fun updateDeviceRotation(displayRotationDegrees: Int) {
         this.displayRotationDegrees = ((displayRotationDegrees % 360) + 360) % 360
+    }
+
+    fun updateUserRotation(userRotationDegrees: Int) {
+        this.userRotationDegrees = ((userRotationDegrees % 360) + 360) % 360
     }
 
     fun attachPreviewSurface(surface: Surface, width: Int, height: Int) {
@@ -260,8 +266,8 @@ class GlSurfaceRenderer(
 
     // Camera2 HAL sets buffer transform on SurfaceTexture so texMatrix already aligns
     // frames to the device's natural portrait orientation (displayRotationDegrees = 0).
-    // Only additional device rotation needs to be compensated here.
-    private fun computeClockwiseRotation(): Int = displayRotationDegrees
+    // Compensate additional device orientation plus manual user rotation.
+    private fun computeClockwiseRotation(): Int = (displayRotationDegrees + userRotationDegrees) % 360
 
     private fun drawToSurface(
         dstW: Int,

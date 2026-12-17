@@ -298,6 +298,8 @@ fun DoubletakeApp(viewModel: MainViewModel) {
                     },
                     onToggleCameraPreview = viewModel::toggleCameraPreview,
                     onToggleCameraPreviewMirrored = viewModel::toggleCameraPreviewMirrored,
+                    onRotateCameraLeft = viewModel::rotateCameraCounterClockwise,
+                    onRotateCameraRight = viewModel::rotateCameraClockwise,
                     onStartCast = requestStartMirror,
                     onStopCast = viewModel::stopMirroring,
                     onReopenCredential = viewModel::reopenCredentialPrompt,
