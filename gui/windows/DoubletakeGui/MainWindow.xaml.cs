@@ -1,7 +1,9 @@
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Interop;
 using DoubletakeGui.Models;
+using DoubletakeGui.Services;
 using DoubletakeGui.ViewModels;
 using DoubletakeGui.Views;
 using Microsoft.Win32;
@@ -23,7 +25,39 @@ public partial class MainWindow : Window
         _viewModel.RenameDeviceRequested += OnRenameDeviceRequested;
         _viewModel.LogEntries.CollectionChanged += OnLogEntriesChanged;
 
-        Loaded += async (_, _) => await _viewModel.InitializeAsync();
+        Loaded += async (_, _) =>
+        {
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            await _viewModel.InitializeAsync();
+        };
+        Closed += (_, _) => SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+    }
+
+    public void BringToFront()
+    {
+        if (!IsVisible)
+        {
+            Show();
+        }
+
+        var wasMinimized = WindowState == WindowState.Minimized;
+        if (wasMinimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        var hwnd = new WindowInteropHelper(this).Handle;
+        SingleInstanceGuard.BringWindowToFront(hwnd, wasMinimized);
+
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        Dispatcher.BeginInvoke(async () => await _viewModel.OnSystemDisplaySettingsChangedAsync());
     }
 
     protected override void OnClosing(CancelEventArgs e)
@@ -62,6 +96,7 @@ public partial class MainWindow : Window
 
     private Task<string?> OnCredentialRequested(CredentialPromptRequest request)
     {
+        Activate();
         var dialog = new PinDialog(request)
         {
             Owner = this
@@ -77,17 +112,6 @@ public partial class MainWindow : Window
             Owner = this
         };
         return dialog.ShowDialog() == true ? dialog.AliasResult : null;
-    }
-
-    private void OnConnectPasswordChanged(object sender, RoutedEventArgs e)
-    {
-        if (sender is System.Windows.Controls.PasswordBox box)
-        {
-            _viewModel.ConnectCredential = box.Password;
-            ConnectPasswordPlaceholder.Visibility = string.IsNullOrEmpty(box.Password)
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-        }
     }
 
     private void OnLogEntriesChanged(object? sender, NotifyCollectionChangedEventArgs e)

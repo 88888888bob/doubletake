@@ -9,7 +9,13 @@
     <AssemblyName>DoubletakeGui</AssemblyName>
     <RootNamespace>DoubletakeGui</RootNamespace>
     <ApplicationTitle>Doubletake</ApplicationTitle>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Version>1.0.0</Version>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\app.ico" />
+    <Resource Include="Assets\logo.png" />
+  </ItemGroup>
 
 </Project>

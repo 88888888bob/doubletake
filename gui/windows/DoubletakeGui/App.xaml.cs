@@ -7,6 +7,7 @@ namespace DoubletakeGui;
 
 public partial class App : Application
 {
+    private SingleInstanceGuard? _singleInstance;
     private AppLogger? _logger;
     private DoubletakeCliService? _cli;
     private MainViewModel? _viewModel;
@@ -14,6 +15,16 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        _singleInstance = new SingleInstanceGuard();
+        if (!_singleInstance.IsFirstInstance)
+        {
+            SingleInstanceGuard.NotifyExistingInstance();
+            _singleInstance.Dispose();
+            _singleInstance = null;
+            Shutdown(0);
+            return;
+        }
 
         _logger = new AppLogger(Dispatcher);
         RegisterGlobalExceptionHandlers();
@@ -25,6 +36,14 @@ public partial class App : Application
 
         var window = new MainWindow(_viewModel);
         MainWindow = window;
+        _singleInstance.StartListening(() =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                _logger?.Info("检测到重复启动请求，已激活并显示当前主窗口。");
+                window.BringToFront();
+            });
+        });
         window.Show();
     }
 
@@ -37,6 +56,8 @@ public partial class App : Application
                 _viewModel.CleanupAsync().GetAwaiter().GetResult();
             }
             _cli?.Dispose();
+            _singleInstance?.Dispose();
+            _singleInstance = null;
             _logger?.Info($"Doubletake GUI 已退出: code={e.ApplicationExitCode}");
         }
         catch (Exception ex)

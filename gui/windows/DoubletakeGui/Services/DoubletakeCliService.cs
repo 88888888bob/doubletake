@@ -470,8 +470,8 @@ public sealed class DoubletakeCliService : IDisposable
     public Task<CliResult<DaemonResponse>> GetDevicesAsync(string exePath, CancellationToken ct = default)
         => RunCtlAsync(exePath, ["ctl", "devices"], logSuccess: false, ct: ct);
 
-    public Task<CliResult<DaemonResponse>> GetDisplaysAsync(string exePath, CancellationToken ct = default)
-        => RunCtlAsync(exePath, ["ctl", "displays"], logSuccess: true, ct: ct);
+    public Task<CliResult<DaemonResponse>> GetDisplaysAsync(string exePath, bool logSuccess = true, CancellationToken ct = default)
+        => RunCtlAsync(exePath, ["ctl", "displays"], logSuccess: logSuccess, ct: ct);
 
     public Task<CliResult<DaemonResponse>> ConnectAsync(
         string exePath,

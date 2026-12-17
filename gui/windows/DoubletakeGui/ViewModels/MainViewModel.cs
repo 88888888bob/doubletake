@@ -38,8 +38,11 @@ public sealed class MainViewModel : ViewModelBase
     private DeviceInfo? _selectedDevice;
     private StreamInfo? _selectedStream;
     private string _manualTargetIp = string.Empty;
-    private string _connectCredential = string.Empty;
     private string _deviceSearchText = string.Empty;
+    private bool _isCredentialDialogOpen;
+    private int _pollTickCount;
+    private string _lastDisplaysSignature = string.Empty;
+    private string _lastDevicesSignature = string.Empty;
     private int _volumePercent = 80;
     private string _resolution = "max";
     private int _fps = 30;
@@ -153,15 +156,6 @@ public sealed class MainViewModel : ViewModelBase
                 RefreshCommandStates();
             }
         }
-    }
-
-    /// <summary>
-    /// 可选：连接需要密码/PIN 设备时预先提供的凭据（仅内存持有，不落盘、不输出日志）。
-    /// </summary>
-    public string ConnectCredential
-    {
-        get => _connectCredential;
-        set => SetProperty(ref _connectCredential, value);
     }
 
     public string DeviceSearchText
@@ -427,12 +421,20 @@ public sealed class MainViewModel : ViewModelBase
         }
 
         var prevSelector = SelectedDisplay?.EffectiveSelector ?? string.Empty;
+        ApplyDisplaysList(result.Data.Displays, prevSelector);
+        _lastDisplaysSignature = BuildDisplaysSignature(result.Data.Displays);
+
+        StatusBanner = $"已识别 {result.Data.Displays.Count} 块活动显示器。";
+    }
+
+    private void ApplyDisplaysList(IReadOnlyList<CaptureDisplay> displays, string prevSelector)
+    {
         Displays.Clear();
         Displays.Add(new CaptureDisplay { SelectorValue = string.Empty, CustomLabel = "默认（Daemon 配置 / 主屏）" });
         Displays.Add(new CaptureDisplay { SelectorValue = "primary", CustomLabel = "主显示器 (primary)" });
         Displays.Add(new CaptureDisplay { SelectorValue = "secondary", CustomLabel = "第一块副屏 (secondary)" });
 
-        foreach (var display in result.Data.Displays)
+        foreach (var display in displays)
         {
             Displays.Add(display);
         }
@@ -440,9 +442,17 @@ public sealed class MainViewModel : ViewModelBase
         SelectedDisplay = Displays.FirstOrDefault(d =>
             string.Equals(d.EffectiveSelector, prevSelector, StringComparison.OrdinalIgnoreCase))
             ?? Displays.FirstOrDefault();
-
-        StatusBanner = $"已识别 {result.Data.Displays.Count} 块活动显示器。";
     }
+
+    private static string BuildDisplaysSignature(IEnumerable<CaptureDisplay> displays)
+        => string.Join(";", displays.Select(d =>
+            $"{d.Index}|{d.Id}|{d.Name}|{d.Primary}|{d.Width}x{d.Height}@{d.X},{d.Y}"));
+
+    private static string BuildDevicesSignature(IEnumerable<DeviceInfo> devices)
+        => string.Join(";", devices
+            .OrderBy(d => d.Ip, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(d => d.Port)
+            .Select(d => $"{d.Ip}:{d.Port}|{d.Name}|{d.Model}|{d.DeviceId}|{d.AudioOnly}"));
 
     private async Task DiscoverDevicesAsync()
     {
@@ -473,6 +483,7 @@ public sealed class MainViewModel : ViewModelBase
 
         _allDevices.Clear();
         _allDevices.AddRange(result.Data.Devices);
+        _lastDevicesSignature = BuildDevicesSignature(_allDevices);
         ApplyDeviceFilterAndSort();
 
         StatusBanner = $"扫描完成，共发现 {_allDevices.Count} 台 AirPlay 设备。";
@@ -588,7 +599,6 @@ public sealed class MainViewModel : ViewModelBase
         var target = !string.IsNullOrWhiteSpace(manual) ? manual : SelectedDevice?.Ip ?? string.Empty;
         var deviceId = string.IsNullOrWhiteSpace(manual) ? SelectedDevice?.DeviceId : null;
         var displaySelector = SelectedDisplay?.EffectiveSelector;
-        var credential = string.IsNullOrWhiteSpace(ConnectCredential) ? null : ConnectCredential;
 
         if (string.IsNullOrWhiteSpace(target))
         {
@@ -606,7 +616,7 @@ public sealed class MainViewModel : ViewModelBase
 
             _promptedPinTargets.Remove(target);
             StatusBanner = $"正在连接 {target}（屏幕：{(string.IsNullOrWhiteSpace(displaySelector) ? "默认" : displaySelector)}）...";
-            var result = await _cli.ConnectAsync(DoubletakePath, target, displaySelector, deviceId, credential);
+            var result = await _cli.ConnectAsync(DoubletakePath, target, displaySelector, deviceId, null);
             if (!result.Success)
             {
                 StatusBanner = $"连接失败：{result.ErrorMessage}";
@@ -800,6 +810,19 @@ public sealed class MainViewModel : ViewModelBase
             IsDaemonRunning = true;
             ApplyStatusResponse(result.Data);
             await CheckAndPromptCredentialAsync(result.Data);
+
+            if (!IsBusy)
+            {
+                _pollTickCount++;
+                if (_pollTickCount % 2 == 0)
+                {
+                    await RefreshDevicesSilentAsync();
+                }
+                if (_pollTickCount % 3 == 0)
+                {
+                    await RefreshDisplaysSilentAsync();
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -809,6 +832,69 @@ public sealed class MainViewModel : ViewModelBase
         {
             _pollSemaphore.Release();
         }
+    }
+
+    public async Task OnSystemDisplaySettingsChangedAsync()
+    {
+        if (!IsDaemonRunning || IsBusy || !IsFileValid || !await _pollSemaphore.WaitAsync(0))
+        {
+            return;
+        }
+
+        try
+        {
+            _logger.Info("检测到系统显示配置变化，触发屏幕列表自动刷新...");
+            await RefreshDisplaysSilentAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("系统显示配置变化自动刷新失败", ex);
+        }
+        finally
+        {
+            _pollSemaphore.Release();
+        }
+    }
+
+    private async Task RefreshDevicesSilentAsync()
+    {
+        var result = await _cli.GetDevicesAsync(DoubletakePath);
+        if (!result.Success || result.Data is null)
+        {
+            return;
+        }
+
+        var signature = BuildDevicesSignature(result.Data.Devices);
+        if (string.Equals(signature, _lastDevicesSignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastDevicesSignature = signature;
+        _allDevices.Clear();
+        _allDevices.AddRange(result.Data.Devices);
+        ApplyDeviceFilterAndSort();
+        _logger.Info($"自动刷新 AirPlay 设备列表: count={_allDevices.Count}");
+    }
+
+    private async Task RefreshDisplaysSilentAsync()
+    {
+        var result = await _cli.GetDisplaysAsync(DoubletakePath, logSuccess: false);
+        if (!result.Success || result.Data is null)
+        {
+            return;
+        }
+
+        var signature = BuildDisplaysSignature(result.Data.Displays);
+        if (string.Equals(signature, _lastDisplaysSignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastDisplaysSignature = signature;
+        var prevSelector = SelectedDisplay?.EffectiveSelector ?? string.Empty;
+        ApplyDisplaysList(result.Data.Displays, prevSelector);
+        _logger.Info($"自动刷新活动显示器列表: count={result.Data.Displays.Count}");
     }
 
     private void ApplyStatusResponse(DaemonResponse? resp)
@@ -883,7 +969,7 @@ public sealed class MainViewModel : ViewModelBase
 
     private async Task CheckAndPromptCredentialAsync(DaemonResponse resp)
     {
-        if (CredentialRequested is null)
+        if (CredentialRequested is null || _isCredentialDialogOpen)
         {
             return;
         }
@@ -919,10 +1005,21 @@ public sealed class MainViewModel : ViewModelBase
         };
 
         _logger.Info($"检测到设备需要认证: target={request.TargetIp}, kind={request.CredentialKind}");
-        var secret = await CredentialRequested.Invoke(request);
+        string? secret;
+        _isCredentialDialogOpen = true;
+        try
+        {
+            secret = await CredentialRequested.Invoke(request);
+        }
+        finally
+        {
+            _isCredentialDialogOpen = false;
+        }
+
         if (string.IsNullOrWhiteSpace(secret))
         {
             _logger.Info($"用户取消了认证输入: target={request.TargetIp}");
+            StatusBanner = "已取消输入，可点击右上角「输入密码/PIN」重新输入。";
             return;
         }
 
@@ -930,9 +1027,20 @@ public sealed class MainViewModel : ViewModelBase
             ? await _cli.ConnectAsync(DoubletakePath, waitingStream!.DeviceIp, null, null, secret)
             : await _cli.SubmitPinAsync(DoubletakePath, secret);
 
-        StatusBanner = pinResult.Success
-            ? "已提交认证凭据，正在继续连接..."
-            : $"认证提交失败：{pinResult.ErrorMessage}";
+        if (pinResult.Success)
+        {
+            if (pinResult.Data is not null)
+            {
+                ApplyStatusResponse(pinResult.Data);
+            }
+            StatusBanner = "已提交认证凭据，正在继续连接...";
+        }
+        else
+        {
+            _promptedPinTargets.Remove(targetIp);
+            _logger.Warn($"提交认证凭据失败: target={targetIp}, error={pinResult.ErrorMessage}");
+            StatusBanner = $"认证提交失败：{pinResult.ErrorMessage}";
+        }
     }
 
     private void BrowseExe()

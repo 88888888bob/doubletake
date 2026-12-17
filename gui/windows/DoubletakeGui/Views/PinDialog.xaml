@@ -7,6 +7,8 @@
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
+        Topmost="True"
+        Icon="pack://application:,,,/Assets/app.ico"
         Background="#F8FAFC">
     <Grid Margin="18">
         <Grid.RowDefinitions>
@@ -30,21 +32,31 @@
                    TextWrapping="Wrap" />
 
         <Grid Grid.Row="2" VerticalAlignment="Top">
-            <PasswordBox x:Name="SecretBox"
-                         Height="34"
-                         VerticalContentAlignment="Center"
-                         Padding="8,0"
-                         FontSize="14"
-                         PasswordChanged="OnSecretPasswordChanged"
-                         ToolTip="输入接收端访问密码或屏幕显示的配对 PIN" />
-            <TextBlock x:Name="SecretPlaceholder"
-                       Text="请输入密码或配对 PIN"
-                       Foreground="#94A3B8"
-                       FontSize="13"
-                       Margin="10,0,8,0"
-                       VerticalAlignment="Center"
-                       IsHitTestVisible="False"
-                       TextTrimming="CharacterEllipsis" />
+            <TextBox x:Name="PinBox"
+                     Height="34"
+                     VerticalContentAlignment="Center"
+                     Padding="8,0"
+                     FontSize="14"
+                     Style="{StaticResource PlaceholderTextBoxStyle}"
+                     Tag="请输入电视屏幕显示的 PIN 码"
+                     ToolTip="输入电视或接收端屏幕上显示的配对 PIN 码" />
+            <Grid x:Name="PasswordContainer" Visibility="Collapsed">
+                <PasswordBox x:Name="SecretBox"
+                             Height="34"
+                             VerticalContentAlignment="Center"
+                             Padding="8,0"
+                             FontSize="14"
+                             PasswordChanged="OnSecretPasswordChanged"
+                             ToolTip="输入接收端访问密码" />
+                <TextBlock x:Name="SecretPlaceholder"
+                           Text="请输入接收端访问密码"
+                           Foreground="#94A3B8"
+                           FontSize="13"
+                           Margin="10,0,8,0"
+                           VerticalAlignment="Center"
+                           IsHitTestVisible="False"
+                           TextTrimming="CharacterEllipsis" />
+            </Grid>
         </Grid>
 
         <StackPanel Grid.Row="3"
