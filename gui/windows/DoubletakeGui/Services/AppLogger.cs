@@ -22,11 +22,48 @@ public sealed class AppLogger
     public AppLogger(Dispatcher? uiDispatcher = null)
     {
         _uiDispatcher = uiDispatcher ?? Application.Current?.Dispatcher;
-        LogDirectory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "doubletake-gui");
-        Directory.CreateDirectory(LogDirectory);
-        LogFilePath = Path.Combine(LogDirectory, "gui.log");
+        (LogDirectory, LogFilePath, var fallbackReason) = ResolveWritableLogLocation();
+        if (!string.IsNullOrWhiteSpace(fallbackReason))
+        {
+            Warn($"程序目录日志不可写，已降级到用户本地目录: {LogFilePath} ({fallbackReason})");
+        }
+    }
+
+    private static (string DirectoryPath, string FilePath, string? FallbackReason) ResolveWritableLogLocation()
+    {
+        var processDir = Path.GetDirectoryName(Environment.ProcessPath);
+        var appDir = string.IsNullOrWhiteSpace(processDir) ? AppContext.BaseDirectory : processDir;
+        var preferredDir = Path.Combine(appDir, "logs");
+        var preferredFile = Path.Combine(preferredDir, "gui.log");
+
+        try
+        {
+            EnsureWritableFile(preferredDir, preferredFile);
+            return (preferredDir, preferredFile, null);
+        }
+        catch (Exception ex)
+        {
+            var fallbackDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "doubletake-gui",
+                "logs");
+            var fallbackFile = Path.Combine(fallbackDir, "gui.log");
+            try
+            {
+                EnsureWritableFile(fallbackDir, fallbackFile);
+            }
+            catch
+            {
+                // 即使兜底目录也不可写，仍保留路径避免初始化崩溃
+            }
+            return (fallbackDir, fallbackFile, $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static void EnsureWritableFile(string dir, string filePath)
+    {
+        Directory.CreateDirectory(dir);
+        using var stream = new FileStream(filePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
     }
 
     public void Info(string message) => Write("INFO", message, null);
@@ -92,7 +129,7 @@ public sealed class AppLogger
 
     private void AppendUiEntry(string line)
     {
-        if (_uiDispatcher is null)
+        if (_uiDispatcher is null || _uiDispatcher.HasShutdownStarted || _uiDispatcher.HasShutdownFinished)
         {
             return;
         }

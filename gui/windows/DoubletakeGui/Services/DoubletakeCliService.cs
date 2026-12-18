@@ -20,6 +20,7 @@ public sealed class DoubletakeCliService : IDisposable
     private readonly AppLogger _logger;
     private readonly SemaphoreSlim _daemonLock = new(1, 1);
     private Process? _ownedDaemonProcess;
+    private bool _disposed;
 
     public bool OwnsDaemonProcess => _ownedDaemonProcess is { HasExited: false };
 
@@ -85,7 +86,7 @@ public sealed class DoubletakeCliService : IDisposable
         bool debug = false,
         CancellationToken ct = default)
     {
-        await _daemonLock.WaitAsync(ct);
+        await _daemonLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (!File.Exists(exePath))
@@ -95,7 +96,7 @@ public sealed class DoubletakeCliService : IDisposable
                 return new CliResult<DaemonResponse> { Success = false, ExitCode = -1, ErrorMessage = msg };
             }
 
-            var probe = await GetStatusAsync(exePath, ct);
+            var probe = await GetStatusAsync(exePath, ct).ConfigureAwait(false);
             if (probe.Success && probe.Data is { Ok: true })
             {
                 _logger.Info($"检测到已有 doubletake daemon 正在运行，复用现有实例: state={probe.Data.State}");
@@ -188,14 +189,14 @@ public sealed class DoubletakeCliService : IDisposable
                     };
                 }
 
-                lastResult = await GetStatusAsync(exePath, ct);
+                lastResult = await GetStatusAsync(exePath, ct).ConfigureAwait(false);
                 if (lastResult.Success && lastResult.Data is { Ok: true })
                 {
                     _logger.Info($"daemon 就绪: pid={process.Id}, state={lastResult.Data.State}");
                     return lastResult;
                 }
 
-                await Task.Delay(250, ct);
+                await Task.Delay(250, ct).ConfigureAwait(false);
             }
 
             var timeoutMsg = lastResult?.ErrorMessage ?? "等待 daemon 控制 Socket 就绪超时 (8s)";
@@ -228,7 +229,12 @@ public sealed class DoubletakeCliService : IDisposable
 
     public async Task StopOwnedDaemonAsync(string exePath)
     {
-        await _daemonLock.WaitAsync();
+        if (_disposed)
+        {
+            return;
+        }
+
+        await _daemonLock.WaitAsync().ConfigureAwait(false);
         try
         {
             var process = _ownedDaemonProcess;
@@ -239,7 +245,8 @@ public sealed class DoubletakeCliService : IDisposable
                 return;
             }
 
-            await StopOwnedProcessInternalAsync(exePath, process, CancellationToken.None);
+            _logger.Info($"正在停止由 GUI 启动的 daemon: pid={process.Id}");
+            await StopOwnedProcessInternalAsync(exePath, process, CancellationToken.None).ConfigureAwait(false);
             process.Dispose();
         }
         finally
@@ -253,14 +260,14 @@ public sealed class DoubletakeCliService : IDisposable
         bool allowExternalProcessKill = true,
         CancellationToken ct = default)
     {
-        await _daemonLock.WaitAsync(ct);
+        await _daemonLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var owned = _ownedDaemonProcess;
             if (owned is not null)
             {
                 _ownedDaemonProcess = null;
-                var stopped = await StopOwnedProcessInternalAsync(exePath, owned, ct);
+                var stopped = await StopOwnedProcessInternalAsync(exePath, owned, ct).ConfigureAwait(false);
                 owned.Dispose();
                 return stopped
                     ? new CliResult<DaemonResponse> { Success = true, ExitCode = 0 }
@@ -283,10 +290,10 @@ public sealed class DoubletakeCliService : IDisposable
             }
 
             _logger.Info("尝试通过 ctl shutdown 优雅结束运行中的 doubletake daemon...");
-            var shutdownResult = await ShutdownDaemonAsync(exePath, ct);
+            var shutdownResult = await ShutdownDaemonAsync(exePath, ct).ConfigureAwait(false);
             if (shutdownResult.Success)
             {
-                if (await WaitForDaemonStoppedAsync(exePath, TimeSpan.FromSeconds(3), ct))
+                if (await WaitForDaemonStoppedAsync(exePath, TimeSpan.FromSeconds(3), ct).ConfigureAwait(false))
                 {
                     _logger.Info("已通过 ctl shutdown 成功结束 doubletake daemon。");
                     return shutdownResult;
@@ -305,7 +312,7 @@ public sealed class DoubletakeCliService : IDisposable
 
             try
             {
-                await DisconnectAsync(exePath, null, ct);
+                await DisconnectAsync(exePath, null, ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -313,13 +320,13 @@ public sealed class DoubletakeCliService : IDisposable
             }
 
             var killedCount = TerminateMatchingDaemonProcesses(exePath);
-            if (await WaitForDaemonStoppedAsync(exePath, TimeSpan.FromSeconds(3), ct))
+            if (await WaitForDaemonStoppedAsync(exePath, TimeSpan.FromSeconds(3), ct).ConfigureAwait(false))
             {
                 _logger.Info($"已结束外部 doubletake daemon（终止匹配进程数: {killedCount}）。");
                 return new CliResult<DaemonResponse> { Success = true, ExitCode = 0 };
             }
 
-            var finalProbe = await GetStatusAsync(exePath, ct);
+            var finalProbe = await GetStatusAsync(exePath, ct).ConfigureAwait(false);
             if (!finalProbe.Success)
             {
                 return new CliResult<DaemonResponse> { Success = true, ExitCode = 0 };
@@ -347,14 +354,14 @@ public sealed class DoubletakeCliService : IDisposable
 
         if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
         {
-            var shutdownResult = await ShutdownDaemonAsync(exePath, ct);
+            var shutdownResult = await ShutdownDaemonAsync(exePath, ct).ConfigureAwait(false);
             if (shutdownResult.Success)
             {
                 using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 waitCts.CancelAfter(TimeSpan.FromSeconds(3));
                 try
                 {
-                    await process.WaitForExitAsync(waitCts.Token);
+                    await process.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
                     _logger.Info($"由 GUI 启动的 daemon 已优雅退出: pid={process.Id}");
                     return true;
                 }
@@ -366,7 +373,7 @@ public sealed class DoubletakeCliService : IDisposable
 
             try
             {
-                await DisconnectAsync(exePath, null, CancellationToken.None);
+                await DisconnectAsync(exePath, null, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -380,7 +387,7 @@ public sealed class DoubletakeCliService : IDisposable
             try
             {
                 process.Kill(entireProcessTree: true);
-                await process.WaitForExitAsync(CancellationToken.None);
+                await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -398,12 +405,12 @@ public sealed class DoubletakeCliService : IDisposable
         while (DateTime.UtcNow < deadline)
         {
             ct.ThrowIfCancellationRequested();
-            var probe = await GetStatusAsync(exePath, ct);
+            var probe = await GetStatusAsync(exePath, ct).ConfigureAwait(false);
             if (!probe.Success)
             {
                 return true;
             }
-            await Task.Delay(200, ct);
+            await Task.Delay(200, ct).ConfigureAwait(false);
         }
         return false;
     }
@@ -622,10 +629,10 @@ public sealed class DoubletakeCliService : IDisposable
 
             var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
             var stderrTask = process.StandardError.ReadToEndAsync(ct);
-            await process.WaitForExitAsync(ct);
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
 
-            var stdout = (await stdoutTask).Trim();
-            var stderr = (await stderrTask).Trim();
+            var stdout = (await stdoutTask.ConfigureAwait(false)).Trim();
+            var stderr = (await stderrTask.ConfigureAwait(false)).Trim();
             sw.Stop();
 
             DaemonResponse? parsed = null;
@@ -699,6 +706,11 @@ public sealed class DoubletakeCliService : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
         _daemonLock.Dispose();
     }
 }

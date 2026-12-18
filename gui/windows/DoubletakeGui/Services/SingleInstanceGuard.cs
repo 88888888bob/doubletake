@@ -24,7 +24,22 @@ public sealed class SingleInstanceGuard : IDisposable
 
     public SingleInstanceGuard()
     {
-        _mutex = new Mutex(initiallyOwned: true, MutexName, out _ownsMutex);
+        _mutex = new Mutex(initiallyOwned: true, MutexName, out var createdNew);
+        if (createdNew)
+        {
+            _ownsMutex = true;
+            return;
+        }
+
+        // 若前一个进程异常崩溃遗留 Abandoned Mutex，非阻塞尝试接管以避免永久无法启动。
+        try
+        {
+            _ownsMutex = _mutex.WaitOne(0, exitContext: false);
+        }
+        catch (AbandonedMutexException)
+        {
+            _ownsMutex = true;
+        }
     }
 
     public void StartListening(Action onActivateRequested)
@@ -155,6 +170,10 @@ public sealed class SingleInstanceGuard : IDisposable
             catch (ApplicationException)
             {
                 // 若当前线程不再持有互斥锁，安全忽略。
+            }
+            catch (ObjectDisposedException)
+            {
+                // 互斥锁已释放，安全忽略。
             }
         }
         _mutex.Dispose();

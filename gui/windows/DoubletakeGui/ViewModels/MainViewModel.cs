@@ -573,13 +573,30 @@ public sealed class MainViewModel : ViewModelBase
         await EnsureDaemonAndLoadInitialDataAsync();
     }
 
-    public async Task CleanupAsync()
+    public void PrepareForExit()
     {
         _pollTimer.Stop();
         _logger.Info("GUI 正在退出并清理后台资源...");
-        await StopCameraPreviewImmediateAsync("正在退出...");
+        _isWindowMinimized = true;
+        Interlocked.Increment(ref _previewGeneration);
+        _previewTargetCameraId = null;
+        Interlocked.Exchange(ref _pendingPreviewFrame, null);
+        IsCameraPreviewActive = false;
+        CameraPreviewFrame = null;
+        CameraPreviewStatusText = "正在退出...";
+    }
+
+    public async Task CleanupBackgroundResourcesAsync()
+    {
+        await _cameraPreview.StopAsync().ConfigureAwait(false);
         _cameraPreview.Dispose();
-        await _cli.StopOwnedDaemonAsync(DoubletakePath);
+        await _cli.StopOwnedDaemonAsync(DoubletakePath).ConfigureAwait(false);
+    }
+
+    public async Task CleanupAsync()
+    {
+        PrepareForExit();
+        await CleanupBackgroundResourcesAsync().ConfigureAwait(false);
     }
 
     public void SetWindowMinimized(bool minimized)

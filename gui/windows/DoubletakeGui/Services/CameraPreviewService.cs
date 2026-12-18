@@ -69,10 +69,10 @@ public sealed class CameraPreviewService : IDisposable
     public async Task StartAsync(string cameraId, string cameraName)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        await _lifecycleLock.WaitAsync();
+        await _lifecycleLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            await StopInternalAsync();
+            await StopInternalAsync().ConfigureAwait(false);
 
             var cts = new CancellationTokenSource();
             var startedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -88,7 +88,7 @@ public sealed class CameraPreviewService : IDisposable
             _workerThread = thread;
             thread.Start();
 
-            await startedTcs.Task;
+            await startedTcs.Task.ConfigureAwait(false);
         }
         finally
         {
@@ -98,10 +98,15 @@ public sealed class CameraPreviewService : IDisposable
 
     public async Task StopAsync()
     {
-        await _lifecycleLock.WaitAsync();
+        if (_disposed)
+        {
+            return;
+        }
+
+        await _lifecycleLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            await StopInternalAsync();
+            await StopInternalAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -110,6 +115,34 @@ public sealed class CameraPreviewService : IDisposable
     }
 
     private async Task StopInternalAsync()
+    {
+        var (cts, thread) = DetachWorkerState();
+
+        if (thread is not null && thread.IsAlive)
+        {
+            var joined = await Task.Run(() => thread.Join(TimeSpan.FromSeconds(3))).ConfigureAwait(false);
+            if (!joined)
+            {
+                _logger.Warn("等待摄像头预览工作线程退出超时 (3s)。");
+            }
+        }
+
+        cts?.Dispose();
+    }
+
+    private void StopWorkerThreadSync()
+    {
+        var (cts, thread) = DetachWorkerState();
+
+        if (thread is not null && thread.IsAlive && !thread.Join(TimeSpan.FromSeconds(3)))
+        {
+            _logger.Warn("同步释放摄像头预览时等待工作线程退出超时 (3s)。");
+        }
+
+        cts?.Dispose();
+    }
+
+    private (CancellationTokenSource? cts, Thread? thread) DetachWorkerState()
     {
         var cts = _cts;
         var thread = _workerThread;
@@ -129,12 +162,7 @@ public sealed class CameraPreviewService : IDisposable
             }
         }
 
-        if (thread is not null && thread.IsAlive)
-        {
-            await Task.Run(() => thread.Join(TimeSpan.FromSeconds(3)));
-        }
-
-        cts?.Dispose();
+        return (cts, thread);
     }
 
     private void RunCaptureLoop(string cameraId, string cameraName, TaskCompletionSource<bool> startedTcs, CancellationToken ct)
@@ -742,8 +770,29 @@ public sealed class CameraPreviewService : IDisposable
             return;
         }
         _disposed = true;
-        StopInternalAsync().GetAwaiter().GetResult();
-        _lifecycleLock.Dispose();
+
+        var acquired = false;
+        try
+        {
+            acquired = _lifecycleLock.Wait(TimeSpan.FromSeconds(3));
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            StopWorkerThreadSync();
+        }
+        finally
+        {
+            if (acquired)
+            {
+                _lifecycleLock.Release();
+            }
+            _lifecycleLock.Dispose();
+        }
     }
 
     [DllImport("ole32.dll")]

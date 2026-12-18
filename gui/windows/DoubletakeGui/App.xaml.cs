@@ -11,6 +11,7 @@ public partial class App : Application
     private AppLogger? _logger;
     private DoubletakeCliService? _cli;
     private MainViewModel? _viewModel;
+    private volatile bool _isExiting;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -28,7 +29,7 @@ public partial class App : Application
 
         _logger = new AppLogger(Dispatcher);
         RegisterGlobalExceptionHandlers();
-        _logger.Info($"Doubletake GUI 启动: args={string.Join(' ', e.Args)}");
+        _logger.Info($"Doubletake GUI 启动: args={string.Join(' ', e.Args)}, logFile={_logger.LogFilePath}");
 
         var settingsStore = new SettingsStore(_logger);
         _cli = new DoubletakeCliService(_logger);
@@ -38,8 +39,17 @@ public partial class App : Application
         MainWindow = window;
         _singleInstance.StartListening(() =>
         {
+            if (_isExiting)
+            {
+                return;
+            }
+
             Dispatcher.BeginInvoke(() =>
             {
+                if (_isExiting)
+                {
+                    return;
+                }
                 _logger?.Info("检测到重复启动请求，已激活并显示当前主窗口。");
                 window.BringToFront();
             });
@@ -49,20 +59,35 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _isExiting = true;
+
         try
         {
-            if (_viewModel is not null)
-            {
-                _viewModel.CleanupAsync().GetAwaiter().GetResult();
-            }
-            _cli?.Dispose();
+            // 先释放单实例锁，确保关闭后立即允许再次打开新实例。
             _singleInstance?.Dispose();
             _singleInstance = null;
+
+            if (_viewModel is not null)
+            {
+                _viewModel.PrepareForExit();
+                var cleanupTask = Task.Run(() => _viewModel.CleanupBackgroundResourcesAsync());
+                if (!cleanupTask.Wait(TimeSpan.FromSeconds(5)))
+                {
+                    _logger?.Warn("等待后台资源清理超时 (5s)，继续退出。");
+                }
+            }
+
             _logger?.Info($"Doubletake GUI 已退出: code={e.ApplicationExitCode}");
         }
         catch (Exception ex)
         {
             _logger?.Error("应用退出清理异常", ex);
+        }
+        finally
+        {
+            _cli?.Dispose();
+            _singleInstance?.Dispose();
+            _singleInstance = null;
         }
 
         base.OnExit(e);
