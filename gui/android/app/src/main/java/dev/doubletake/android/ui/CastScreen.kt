@@ -26,6 +26,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flip
@@ -68,6 +70,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -120,6 +123,8 @@ fun CastScreen(
     onSelectReceiver: (AirPlayReceiver) -> Unit,
     onToggleFavorite: (AirPlayReceiver) -> Unit,
     onRenameReceiver: (ReceiverListItem) -> Unit,
+    onPreviousReceiverPage: () -> Unit,
+    onNextReceiverPage: () -> Unit,
     onManualHostChange: (String) -> Unit,
     onManualPortChange: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -178,11 +183,23 @@ fun CastScreen(
         )
 
         ReceiversCard(
-            state = state,
+            pagedReceivers = state.pagedReceivers,
+            totalFilteredCount = state.filteredReceivers.size,
+            totalDiscoveredCount = state.receivers.size,
+            currentPage = state.receiverPage,
+            totalPages = state.receiverTotalPages,
+            pageSize = RECEIVER_PAGE_SIZE,
+            isScanning = state.isScanning,
+            searchQuery = state.deviceSearchQuery,
+            selectedReceiverKey = state.selectedReceiver?.stableKey,
+            manualHost = state.manualHost,
+            manualPort = state.manualPort,
             onSearchQueryChange = onSearchQueryChange,
             onSelectReceiver = onSelectReceiver,
             onToggleFavorite = onToggleFavorite,
             onRenameReceiver = onRenameReceiver,
+            onPreviousPage = onPreviousReceiverPage,
+            onNextPage = onNextReceiverPage,
             onManualHostChange = onManualHostChange,
             onManualPortChange = onManualPortChange,
         )
@@ -842,14 +859,28 @@ private fun AudioControlCard(
 
 @Composable
 private fun ReceiversCard(
-    state: MainUiState,
+    pagedReceivers: List<ReceiverListItem>,
+    totalFilteredCount: Int,
+    totalDiscoveredCount: Int,
+    currentPage: Int,
+    totalPages: Int,
+    pageSize: Int,
+    isScanning: Boolean,
+    searchQuery: String,
+    selectedReceiverKey: String?,
+    manualHost: String,
+    manualPort: String,
     onSearchQueryChange: (String) -> Unit,
     onSelectReceiver: (AirPlayReceiver) -> Unit,
     onToggleFavorite: (AirPlayReceiver) -> Unit,
     onRenameReceiver: (ReceiverListItem) -> Unit,
+    onPreviousPage: () -> Unit,
+    onNextPage: () -> Unit,
     onManualHostChange: (String) -> Unit,
     onManualPortChange: (String) -> Unit,
 ) {
+    val isManualBlank = manualHost.isBlank()
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -863,11 +894,11 @@ private fun ReceiversCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "局域网 AirPlay 设备 (${state.filteredReceivers.size})",
+                    text = "局域网 AirPlay 设备 ($totalFilteredCount)",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                if (state.isScanning) {
+                if (isScanning) {
                     Text(
                         text = "扫描中...",
                         style = MaterialTheme.typography.labelSmall,
@@ -877,13 +908,13 @@ private fun ReceiversCard(
             }
 
             OutlinedTextField(
-                value = state.deviceSearchQuery,
+                value = searchQuery,
                 onValueChange = onSearchQueryChange,
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = { Text("搜索别名、名称、型号或 IP") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
-                    if (state.deviceSearchQuery.isNotEmpty()) {
+                    if (searchQuery.isNotEmpty()) {
                         IconButton(onClick = { onSearchQueryChange("") }) {
                             Icon(Icons.Default.Close, contentDescription = "清空搜索")
                         }
@@ -893,12 +924,12 @@ private fun ReceiversCard(
                 shape = RoundedCornerShape(12.dp),
             )
 
-            if (state.filteredReceivers.isEmpty()) {
+            if (totalFilteredCount == 0) {
                 Text(
-                    text = if (state.receivers.isEmpty()) {
+                    text = if (totalDiscoveredCount == 0) {
                         "暂未发现 AirPlay 设备，请点击右上角扫描或手动输入 IP。"
                     } else {
-                        "没有匹配“${state.deviceSearchQuery}”的设备。"
+                        "没有匹配“${searchQuery}”的设备。"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -906,92 +937,72 @@ private fun ReceiversCard(
                 )
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    state.filteredReceivers.forEach { item ->
-                        val dev = item.receiver
-                        val isSelected = state.selectedReceiver?.stableKey == dev.stableKey &&
-                            state.manualHost.isBlank()
-                        val subtitleParts = buildList {
-                            if (item.alias.isNotBlank() && dev.name.isNotBlank()) add(dev.name)
-                            add("${dev.host}:${dev.port}")
-                            if (dev.model.isNotBlank()) add(dev.model)
-                        }
-
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
+                    pagedReceivers.forEach { item ->
+                        key(item.receiver.stableKey) {
+                            val dev = item.receiver
+                            val isSelected = selectedReceiverKey == dev.stableKey && isManualBlank
+                            ReceiverItemRow(
+                                item = item,
+                                isSelected = isSelected,
+                                onSelect = {
                                     onManualHostChange("")
                                     onSelectReceiver(dev)
                                 },
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            border = if (isSelected) {
-                                BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
-                            } else {
-                                null
-                            },
+                                onToggleFavorite = { onToggleFavorite(dev) },
+                                onRename = { onRenameReceiver(item) },
+                            )
+                        }
+                    }
+                }
+
+                if (totalPages > 1 && pagedReceivers.isNotEmpty()) {
+                    val rangeStart = currentPage * pageSize + 1
+                    val rangeEnd = rangeStart + pagedReceivers.size - 1
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = onPreviousPage,
+                            enabled = currentPage > 0,
+                            shape = RoundedCornerShape(10.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RadioButton(
-                                    selected = isSelected,
-                                    onClick = {
-                                        onManualHostChange("")
-                                        onSelectReceiver(dev)
-                                    },
-                                )
-                                IconButton(
-                                    onClick = { onToggleFavorite(dev) },
-                                    modifier = Modifier.size(36.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = if (item.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
-                                        contentDescription = "收藏设备",
-                                        tint = if (item.isFavorite) {
-                                            DoubletakeColors.FavoriteGold
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                    )
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(horizontal = 4.dp),
-                                ) {
-                                    Text(
-                                        text = item.displayName,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = subtitleParts.joinToString(" · "),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                FilledTonalIconButton(
-                                    onClick = { onRenameReceiver(item) },
-                                    modifier = Modifier.size(34.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Edit,
-                                        contentDescription = "重命名",
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
+                            Icon(
+                                imageVector = Icons.Default.ChevronLeft,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(2.dp))
+                            Text("上一页")
+                        }
+
+                        Text(
+                            text = "第 ${currentPage + 1} / $totalPages 页 · $rangeStart-$rangeEnd / $totalFilteredCount",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp),
+                        )
+
+                        OutlinedButton(
+                            onClick = onNextPage,
+                            enabled = currentPage < totalPages - 1,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("下一页")
+                            Spacer(Modifier.width(2.dp))
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
                         }
                     }
                 }
@@ -1007,7 +1018,7 @@ private fun ReceiversCard(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = state.manualHost,
+                    value = manualHost,
                     onValueChange = onManualHostChange,
                     label = { Text("接收端 IP") },
                     placeholder = { Text("如 192.168.1.50") },
@@ -1016,13 +1027,94 @@ private fun ReceiversCard(
                     shape = RoundedCornerShape(12.dp),
                 )
                 OutlinedTextField(
-                    value = state.manualPort,
+                    value = manualPort,
                     onValueChange = onManualPortChange,
                     label = { Text("端口") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReceiverItemRow(
+    item: ReceiverListItem,
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onRename: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onSelect),
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+        },
+        shape = RoundedCornerShape(12.dp),
+        border = if (isSelected) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            null
+        },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(
+                selected = isSelected,
+                onClick = onSelect,
+            )
+            IconButton(
+                onClick = onToggleFavorite,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = if (item.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = "收藏设备",
+                    tint = if (item.isFavorite) {
+                        DoubletakeColors.FavoriteGold
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp),
+            ) {
+                Text(
+                    text = item.displayName,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = item.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            FilledTonalIconButton(
+                onClick = onRename,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Edit,
+                    contentDescription = "重命名",
+                    modifier = Modifier.size(16.dp),
                 )
             }
         }

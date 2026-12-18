@@ -2,6 +2,7 @@ package dev.doubletake.android.ui
 
 import android.app.Application
 import android.content.Intent
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -30,16 +31,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+const val RECEIVER_PAGE_SIZE = 8
+
 data class ReceiverListItem(
     val receiver: AirPlayReceiver,
     val displayName: String,
     val alias: String,
+    val subtitle: String,
     val isFavorite: Boolean,
 )
 
 data class MainUiState(
     val receivers: List<AirPlayReceiver> = emptyList(),
     val filteredReceivers: List<ReceiverListItem> = emptyList(),
+    val pagedReceivers: List<ReceiverListItem> = emptyList(),
+    val receiverPage: Int = 0,
+    val receiverTotalPages: Int = 1,
     val selectedReceiver: AirPlayReceiver? = null,
     val activeTargetName: String = "",
     val manualHost: String = "",
@@ -59,18 +66,23 @@ data class MainUiState(
     val stats: StreamStats? = null,
     val credentialPrompt: CredentialPrompt? = null,
     val renamingReceiver: ReceiverListItem? = null,
-    val logs: List<String> = emptyList(),
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
+    companion object {
+        private const val TAG = "MainViewModel"
+    }
+
     private val settingsStore = SettingsStore(application)
     private val discovery = NsdAirPlayDiscovery(application)
     private var scanJob: Job? = null
+    private val discoveryLock = Any()
     private var nsdReceivers: List<AirPlayReceiver> = emptyList()
     private var goReceivers: List<AirPlayReceiver> = emptyList()
 
     private val _uiState = MutableStateFlow(loadInitialState(application))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+    val logs: StateFlow<List<String>> = GoCoreBridge.logs
 
     private var pendingTarget: AirPlayReceiver? = null
 
@@ -97,11 +109,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             GoCoreBridge.credentialPrompt.collect { prompt ->
                 _uiState.update { it.copy(credentialPrompt = prompt) }
-            }
-        }
-        viewModelScope.launch {
-            GoCoreBridge.logs.collect { logs ->
-                _uiState.update { it.copy(logs = logs) }
             }
         }
         startDiscovery()
@@ -134,14 +141,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scanJob = viewModelScope.launch {
             launch {
                 discovery.observeReceivers().collect { list ->
-                    nsdReceivers = list
+                    synchronized(discoveryLock) {
+                        nsdReceivers = list
+                    }
                     mergeAndPublishReceivers()
                 }
             }
             launch(Dispatchers.IO) {
                 runCatching {
                     val goDevices = GoCoreBridge.discoverDevices(getApplication(), 2500)
-                    goReceivers = goDevices
+                    synchronized(discoveryLock) {
+                        goReceivers = goDevices
+                    }
                     mergeAndPublishReceivers()
                 }.onFailure { err ->
                     GoCoreBridge.appendLog("[ANDROID] Go mDNS discovery warning: ${err.message}")
@@ -152,7 +163,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun mergeAndPublishReceivers() {
-        val merged = (nsdReceivers + goReceivers).distinctBy { it.stableKey }
+        val merged = synchronized(discoveryLock) {
+            (nsdReceivers + goReceivers).distinctBy { it.stableKey }
+        }
         updateReceivers { merged }
     }
 
@@ -200,7 +213,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSearchQuery(query: String) {
         _uiState.update { state ->
-            rebuildFilteredList(state.copy(deviceSearchQuery = query))
+            rebuildFilteredList(state.copy(deviceSearchQuery = query), requestedPage = 0)
+        }
+    }
+
+    fun previousReceiverPage() {
+        goToReceiverPage(_uiState.value.receiverPage - 1)
+    }
+
+    fun nextReceiverPage() {
+        goToReceiverPage(_uiState.value.receiverPage + 1)
+    }
+
+    fun goToReceiverPage(page: Int) {
+        _uiState.update { state ->
+            val totalPages = maxOf(1, state.receiverTotalPages)
+            val clampedPage = page.coerceIn(0, totalPages - 1)
+            if (clampedPage == state.receiverPage) {
+                return@update state
+            }
+            val paged = sliceReceiversPage(state.filteredReceivers, clampedPage)
+            Log.d(
+                TAG,
+                "receiver page changed: ${clampedPage + 1}/$totalPages " +
+                    "(items=${paged.size}, total=${state.filteredReceivers.size})",
+            )
+            state.copy(
+                pagedReceivers = paged,
+                receiverPage = clampedPage,
+            )
         }
     }
 
@@ -436,12 +477,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setVolumePercent(percent: Int) {
         val clamped = percent.coerceIn(0, 100)
+        val shouldMute = clamped == 0
+        var changed = false
         _uiState.update { state ->
-            val next = state.copy(volumePercent = clamped, isMuted = clamped == 0)
+            if (state.volumePercent == clamped && state.isMuted == shouldMute) {
+                return@update state
+            }
+            changed = true
+            val next = state.copy(volumePercent = clamped, isMuted = shouldMute)
             persist(next)
             next
         }
-        applyCurrentVolumeIfStreaming()
+        if (changed) {
+            applyCurrentVolumeIfStreaming()
+        }
     }
 
     fun mute() {
@@ -477,7 +526,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         GoCoreBridge.clearLogs()
     }
 
-    fun exportLogsText(): String = _uiState.value.logs.joinToString(separator = "\n")
+    fun exportLogsText(): String = GoCoreBridge.logs.value.joinToString(separator = "\n")
 
     fun stopMirroring() {
         val app = getApplication<Application>()
@@ -499,16 +548,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun rebuildFilteredList(state: MainUiState): MainUiState {
+    private fun rebuildFilteredList(
+        state: MainUiState,
+        requestedPage: Int = state.receiverPage,
+    ): MainUiState {
         val query = state.deviceSearchQuery.trim()
         val items = state.receivers.map { dev ->
             val alias = state.deviceAliases[dev.stableKey].orEmpty()
             val displayName = alias.ifBlank { dev.name.ifBlank { dev.host } }
             val isFav = state.favoriteKeys.contains(dev.stableKey)
+            val subtitle = buildList {
+                if (alias.isNotBlank() && dev.name.isNotBlank()) add(dev.name)
+                add("${dev.host}:${dev.port}")
+                if (dev.model.isNotBlank()) add(dev.model)
+            }.joinToString(" · ")
             ReceiverListItem(
                 receiver = dev,
                 displayName = displayName,
                 alias = alias,
+                subtitle = subtitle,
                 isFavorite = isFav,
             )
         }.filter { item ->
@@ -524,7 +582,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             compareByDescending<ReceiverListItem> { it.isFavorite }
                 .thenBy { it.displayName.lowercase() }
         )
-        return state.copy(filteredReceivers = items)
+        val totalPages = maxOf(1, (items.size + RECEIVER_PAGE_SIZE - 1) / RECEIVER_PAGE_SIZE)
+        val clampedPage = requestedPage.coerceIn(0, totalPages - 1)
+        val paged = sliceReceiversPage(items, clampedPage)
+        return state.copy(
+            filteredReceivers = items,
+            pagedReceivers = paged,
+            receiverPage = clampedPage,
+            receiverTotalPages = totalPages,
+        )
+    }
+
+    private fun sliceReceiversPage(
+        items: List<ReceiverListItem>,
+        page: Int,
+    ): List<ReceiverListItem> {
+        if (items.isEmpty()) return emptyList()
+        val fromIndex = page * RECEIVER_PAGE_SIZE
+        if (fromIndex >= items.size) return emptyList()
+        val toIndex = minOf(fromIndex + RECEIVER_PAGE_SIZE, items.size)
+        return items.subList(fromIndex, toIndex).toList()
     }
 
     private fun persist(state: MainUiState) {

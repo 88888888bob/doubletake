@@ -5,15 +5,21 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import dev.doubletake.android.model.AirPlayReceiver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class NsdAirPlayDiscovery(private val context: Context) {
 
@@ -21,6 +27,7 @@ class NsdAirPlayDiscovery(private val context: Context) {
         private const val TAG = "NsdAirPlayDiscovery"
         private const val SERVICE_AIRPLAY = "_airplay._tcp."
         private const val SERVICE_RAOP = "_raop._tcp."
+        private const val PUBLISH_THROTTLE_MS = 250L
     }
 
     fun observeReceivers(): Flow<List<AirPlayReceiver>> = callbackFlow {
@@ -34,34 +41,61 @@ class NsdAirPlayDiscovery(private val context: Context) {
         val discovered = ConcurrentHashMap<String, AirPlayReceiver>()
         val nameToKey = ConcurrentHashMap<String, String>()
         val resolveQueue = Channel<Pair<NsdServiceInfo, String>>(Channel.UNLIMITED)
+        val dirty = AtomicBoolean(false)
+        val lastPublishAtMs = AtomicLong(0L)
+        var lastPublished: List<AirPlayReceiver>? = null
 
-        fun publish() {
+        fun publishSnapshotIfNeeded() {
+            if (!dirty.getAndSet(false)) return
             val list = discovered.values
                 .distinctBy { it.stableKey }
                 .sortedBy { it.name.lowercase() }
-            trySend(list)
+            if (list != lastPublished) {
+                lastPublished = list
+                lastPublishAtMs.set(SystemClock.elapsedRealtime())
+                Log.d(TAG, "published ${list.size} NSD AirPlay receivers")
+                trySend(list)
+            }
+        }
+
+        fun requestPublish() {
+            dirty.set(true)
+        }
+
+        val throttleJob = launch(Dispatchers.Default) {
+            while (isActive) {
+                if (dirty.get()) {
+                    val elapsed = SystemClock.elapsedRealtime() - lastPublishAtMs.get()
+                    if (lastPublished == null || elapsed >= PUBLISH_THROTTLE_MS) {
+                        publishSnapshotIfNeeded()
+                    }
+                }
+                delay(50L)
+            }
         }
 
         // Android NsdManager on API < 34 rejects concurrent resolveService calls.
-        val resolverJob = launch {
+        val resolverJob = launch(Dispatchers.Default) {
             for ((info, serviceType) in resolveQueue) {
                 val resolved = resolveSequentially(nsd, info) ?: continue
                 val receiver = toReceiver(resolved, serviceType) ?: continue
                 nameToKey[info.serviceName] = receiver.stableKey
                 discovered[receiver.stableKey] = mergeReceiver(discovered[receiver.stableKey], receiver)
-                publish()
+                requestPublish()
             }
         }
 
         val airplayListener = createDiscoveryListener(SERVICE_AIRPLAY, resolveQueue) { serviceName ->
             val key = nameToKey.remove(serviceName) ?: serviceName
-            discovered.remove(key)
-            publish()
+            if (discovered.remove(key) != null) {
+                requestPublish()
+            }
         }
         val raopListener = createDiscoveryListener(SERVICE_RAOP, resolveQueue) { serviceName ->
             val key = nameToKey.remove(serviceName) ?: serviceName
-            discovered.remove(key)
-            publish()
+            if (discovered.remove(key) != null) {
+                requestPublish()
+            }
         }
 
         runCatching {
@@ -77,6 +111,7 @@ class NsdAirPlayDiscovery(private val context: Context) {
             runCatching { nsd.stopServiceDiscovery(raopListener) }
             resolveQueue.close()
             resolverJob.cancel()
+            throttleJob.cancel()
             runCatching {
                 if (multicastLock?.isHeld == true) {
                     multicastLock.release()

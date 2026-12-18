@@ -315,6 +315,8 @@ fun DoubletakeApp(viewModel: MainViewModel) {
                     onSelectReceiver = viewModel::selectReceiver,
                     onToggleFavorite = viewModel::toggleFavorite,
                     onRenameReceiver = viewModel::openRenameDialog,
+                    onPreviousReceiverPage = viewModel::previousReceiverPage,
+                    onNextReceiverPage = viewModel::nextReceiverPage,
                     onManualHostChange = viewModel::updateManualHost,
                     onManualPortChange = viewModel::updateManualPort,
                 )
@@ -325,11 +327,7 @@ fun DoubletakeApp(viewModel: MainViewModel) {
                     onResetSettings = viewModel::resetSettings,
                 )
 
-                AppTab.LOGS -> LogsScreen(
-                    logs = state.logs,
-                    onClearLogs = viewModel::clearLogs,
-                    onExportLogsText = viewModel::exportLogsText,
-                )
+                AppTab.LOGS -> LogsTabContent(viewModel = viewModel)
             }
         }
     }
@@ -401,4 +399,14 @@ fun DoubletakeApp(viewModel: MainViewModel) {
             },
         )
     }
+}
+
+@Composable
+private fun LogsTabContent(viewModel: MainViewModel) {
+    val logs by viewModel.logs.collectAsState()
+    LogsScreen(
+        logs = logs,
+        onClearLogs = viewModel::clearLogs,
+        onExportLogsText = viewModel::exportLogsText,
+    )
 }
