@@ -256,3 +256,42 @@ func TestAutomaticVideoRateControlHonorsExplicitBitrate(t *testing.T) {
 		t.Fatal("automatic linked capture did not enable rate control")
 	}
 }
+
+func TestVideoRateControllerClearsSyntheticBandwidthAfterRecovery(t *testing.T) {
+	runtime := &fakeCaptureRuntimeController{}
+	var state videoRateState
+	// maxBitrateKbps=2900 yields a synthetic seed of ~3.86 Mbps (< 4 Mbps),
+	// which would otherwise permanently pin 60fps down to 30fps on platforms
+	// without TCP_INFO after a single transient slow write.
+	controller := newVideoRateController(runtime, 2900, 60, func(current videoRateState) { state = current })
+	receiver := controller.attachReceiver()
+	now := time.Now()
+
+	controller.observe(receiver, videoTransportMetrics{At: now, WriteDuration: videoSlowWrite})
+	if len(runtime.bitrates) != 1 || runtime.bitrates[0] != 2175 {
+		t.Fatalf("bitrate changes after slow-write = %v, want [2175]", runtime.bitrates)
+	}
+
+	// Recover bitrate back to maxBitrateKbps with healthy portable observations.
+	controller.observe(receiver, videoTransportMetrics{At: now.Add(videoTelemetryInterval)})
+	t1 := now.Add(videoTelemetryInterval + videoRecoveryHold)
+	controller.observe(receiver, videoTransportMetrics{At: t1})
+	t2 := t1.Add(videoRecoveryHold)
+	controller.observe(receiver, videoTransportMetrics{At: t2})
+	if state.bitrateKbps != 2900 {
+		t.Fatalf("recovered bitrate = %d, want 2900", state.bitrateKbps)
+	}
+
+	// Stay healthy for one more hold; the synthetic cap must be cleared so FPS
+	// is never pinned below 60 by the stale slow-write seed.
+	t3 := t2.Add(videoRecoveryHold)
+	controller.observe(receiver, videoTransportMetrics{At: t3})
+	t4 := t3.Add(videoRecoveryHold + time.Second)
+	controller.observe(receiver, videoTransportMetrics{At: t4})
+	if state.estimatedBandwidthKbps != 0 {
+		t.Fatalf("synthetic bandwidth cap persisted after healthy recovery: %+v", state)
+	}
+	if len(runtime.frames) != 0 {
+		t.Fatalf("transient slow-write pinned frame rate: %v", runtime.frames)
+	}
+}

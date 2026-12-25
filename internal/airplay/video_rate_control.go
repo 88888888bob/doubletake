@@ -22,6 +22,7 @@ const (
 	videoSlowWrite         = 25 * time.Millisecond
 	videoQueueDelayLimit   = 10 * time.Millisecond
 	videoQueueDelaySamples = 3
+	videoRateLogInterval   = 5 * time.Second
 )
 
 // videoTransportMetrics is deliberately independent of Linux's tcp_info.
@@ -55,6 +56,7 @@ func (sample videoTransportMetrics) hasTransportSample() bool {
 type videoReceiverRateState struct {
 	lastSeen           time.Time
 	availableBps       uint64
+	syntheticAvailable bool // seeded from slow-write without socket bandwidth telemetry
 	bytesAcked         uint64
 	bytesRetransmitted uint64
 	notSentBytes       uint32
@@ -82,6 +84,7 @@ type videoRateController struct {
 
 	recoverySince     time.Time
 	lastBitrateChange time.Time
+	lastCongestionLog time.Time
 	fpsCandidate      int
 	fpsCandidateSince time.Time
 
@@ -154,15 +157,24 @@ func (c *videoRateController) observe(id uint64, sample videoTransportMetrics) {
 	estimate := c.estimateAvailableBandwidthLocked(sample)
 	if estimate != 0 {
 		receiver.availableBps = estimate
+		receiver.syntheticAvailable = false
 	} else if receiver.congested && receiver.availableBps == 0 {
 		// Slow writes remain useful on platforms without a socket bandwidth API.
 		// Seed an estimate whose 75-percent allocation equals the current rate;
-		// the congestion backoff below will then lower it once.
-		receiver.availableBps = saturatingRatio(
-			uint64(c.bitrateKbps*1000),
+		// the congestion backoff below will then lower it once. Round up so
+		// integer division cannot shave 1 kbps off the recovery ceiling.
+		receiver.availableBps = saturatingCeilRatio(
+			uint64(c.bitrateKbps)*1000,
 			videoBandwidthAllocationDenominator,
 			videoBandwidthAllocationNumerator,
 		)
+		receiver.syntheticAvailable = true
+	}
+	if receiver.congested && (c.lastCongestionLog.IsZero() || sample.At.Sub(c.lastCongestionLog) >= videoRateLogInterval) {
+		c.lastCongestionLog = sample.At
+		log.Printf("[RATE] congestion receiver=%d reason=%s write=%v rtt=%v queue_delay=%v notsent=%d available=%d kbps bitrate=%d kbps fps=%d",
+			id, reason, sample.WriteDuration, sample.RoundTripTime, receiver.queueDelay,
+			sample.NotSentBytes, receiver.availableBps/1000, c.bitrateKbps, c.fps)
 	}
 	dbg("[RATE] receiver=%d available=%d kbps delivery=%d kbps pacing=%d kbps cwnd=%d kbps rtt=%v rttvar=%v queue-delay=%v notsent=%d write=%v congested=%t reason=%s",
 		id, receiver.availableBps/1000, sample.DeliveryRateBps/1000, sample.PacingRateBps/1000,
@@ -333,16 +345,62 @@ func (c *videoRateController) recalculateLocked(now time.Time) {
 				desired = c.bitrateKbps + step
 			}
 			c.applyBitrateLocked(desired, now)
+			c.relaxSyntheticBandwidthLocked(false)
 			c.recoverySince = now
 		}
 	default:
 		if congested {
 			c.recoverySince = time.Time{}
+		} else if c.bitrateKbps >= c.maxBitrateKbps && c.hasSyntheticBandwidthLocked(now) {
+			// On platforms without socket bandwidth telemetry, do not let an
+			// earlier slow-write seed permanently pin FPS below maxFPS once
+			// bitrate has recovered and writes remain healthy.
+			if c.recoverySince.IsZero() {
+				c.recoverySince = now
+			} else if now.Sub(c.recoverySince) >= videoRecoveryHold {
+				c.relaxSyntheticBandwidthLocked(true)
+				available = c.weakestBandwidthLocked(now)
+				c.recoverySince = time.Time{}
+			}
 		}
 	}
 
+	if available == 0 {
+		c.resetFPSCandidateLocked()
+		c.publishLocked(0)
+		return
+	}
 	c.updateFPSLocked(appleVideoFrameRate(available, c.maxFPS), now)
 	c.publishLocked(available)
+}
+
+func (c *videoRateController) hasSyntheticBandwidthLocked(now time.Time) bool {
+	for _, receiver := range c.receivers {
+		if receiver.syntheticAvailable && receiver.availableBps != 0 &&
+			!receiver.lastSeen.IsZero() && now.Sub(receiver.lastSeen) <= videoTelemetryMaxAge {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *videoRateController) relaxSyntheticBandwidthLocked(clear bool) {
+	floor := saturatingCeilRatio(
+		uint64(c.bitrateKbps)*1000,
+		videoBandwidthAllocationDenominator,
+		videoBandwidthAllocationNumerator,
+	)
+	for _, receiver := range c.receivers {
+		if !receiver.syntheticAvailable {
+			continue
+		}
+		if clear {
+			receiver.availableBps = 0
+			receiver.syntheticAvailable = false
+		} else if receiver.availableBps < floor {
+			receiver.availableBps = floor
+		}
+	}
 }
 
 func (c *videoRateController) weakestBandwidthLocked(now time.Time) uint64 {
@@ -478,6 +536,32 @@ func saturatingRatio(value, numerator, denominator uint64) uint64 {
 		return ^uint64(0)
 	}
 	fraction := remainder * numerator / denominator
+	if fraction > ^uint64(0)-whole {
+		return ^uint64(0)
+	}
+	return whole + fraction
+}
+
+func saturatingCeilRatio(value, numerator, denominator uint64) uint64 {
+	if denominator == 0 {
+		return ^uint64(0)
+	}
+	quotient, remainder := value/denominator, value%denominator
+	whole := saturatingMultiply(quotient, numerator)
+	if whole == ^uint64(0) {
+		return whole
+	}
+	if remainder != 0 && numerator > ^uint64(0)/remainder {
+		return ^uint64(0)
+	}
+	num := remainder * numerator
+	fraction := num / denominator
+	if num%denominator != 0 {
+		if fraction == ^uint64(0) {
+			return ^uint64(0)
+		}
+		fraction++
+	}
 	if fraction > ^uint64(0)-whole {
 		return ^uint64(0)
 	}

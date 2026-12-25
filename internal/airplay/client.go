@@ -1523,8 +1523,18 @@ func newMirrorCipher(key, iv []byte) (*mirrorCipher, error) {
 // EncryptFrame encrypts a single video frame payload, matching the
 // receiver's mirror_buffer_decrypt block-alignment scheme.
 func (mc *mirrorCipher) EncryptFrame(payload []byte) []byte {
+	return mc.EncryptFrameInto(make([]byte, len(payload)), payload)
+}
+
+// EncryptFrameInto encrypts payload into dst (which may alias payload for
+// zero-allocation in-place encryption) and returns the encrypted slice.
+func (mc *mirrorCipher) EncryptFrameInto(dst, payload []byte) []byte {
 	inputLen := len(payload)
-	out := make([]byte, inputLen)
+	if cap(dst) < inputLen {
+		dst = make([]byte, inputLen)
+	} else {
+		dst = dst[:inputLen]
+	}
 	pos := 0
 
 	// Step 1: XOR prefix bytes using cached keystream from previous frame's
@@ -1537,7 +1547,7 @@ func (mc *mirrorCipher) EncryptFrame(payload []byte) []byte {
 		}
 		ogStart := 16 - available
 		for i := 0; i < n; i++ {
-			out[i] = payload[i] ^ mc.og[ogStart+i]
+			dst[i] = payload[i] ^ mc.og[ogStart+i]
 		}
 		pos = n
 		if n < available {
@@ -1546,15 +1556,16 @@ func (mc *mirrorCipher) EncryptFrame(payload []byte) []byte {
 			remaining := available - n
 			copy(mc.og[16-remaining:], mc.og[ogStart+n:])
 			mc.nextCryptCount = remaining
-			return out
+			return dst
 		}
 		mc.nextCryptCount = 0
 	}
 
 	// Step 2: Advance CTR to next 16-byte boundary (aes_ctr_start_fresh_block).
 	if mc.blockOffset > 0 {
-		waste := make([]byte, 16-mc.blockOffset)
-		mc.stream.XORKeyStream(waste, waste)
+		var waste [16]byte
+		skip := 16 - mc.blockOffset
+		mc.stream.XORKeyStream(waste[:skip], waste[:skip])
 		mc.blockOffset = 0
 	}
 
@@ -1563,7 +1574,7 @@ func (mc *mirrorCipher) EncryptFrame(payload []byte) []byte {
 	// Step 3: Encrypt full 16-byte blocks.
 	fullBlocks := (remaining / 16) * 16
 	if fullBlocks > 0 {
-		mc.stream.XORKeyStream(out[pos:pos+fullBlocks], payload[pos:pos+fullBlocks])
+		mc.stream.XORKeyStream(dst[pos:pos+fullBlocks], payload[pos:pos+fullBlocks])
 		mc.blockOffset = 0 // still aligned after full blocks
 		pos += fullBlocks
 	}
@@ -1575,14 +1586,14 @@ func (mc *mirrorCipher) EncryptFrame(payload []byte) []byte {
 		var padded [16]byte
 		copy(padded[:restLen], payload[pos:pos+restLen])
 		mc.stream.XORKeyStream(padded[:], padded[:])
-		copy(out[pos:], padded[:restLen])
+		copy(dst[pos:], padded[:restLen])
 		// Cache the full decrypted block for next frame's step 1.
 		mc.og = padded
 		mc.nextCryptCount = 16 - restLen
 		mc.blockOffset = 0 // we encrypted a full 16-byte block
 	}
 
-	return out
+	return dst
 }
 
 // maxResponseBody bounds what a receiver can make the sender allocate from a

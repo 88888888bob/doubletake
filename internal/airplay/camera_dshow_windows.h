@@ -24,8 +24,11 @@ void dt_win_dshow_camera_list_free(DTDShowCameraInfo *items, int count);
 
 DTDShowCamera *dt_win_dshow_camera_open(const char *selector, int target_w, int target_h,
     int *out_w, int *out_h, int *out_bottom_up, int *out_fmt, int32_t *status);
+int32_t dt_win_dshow_camera_wait_frame(DTDShowCamera *cam, uint32_t timeout_ms);
 int32_t dt_win_dshow_camera_read_frame(DTDShowCamera *cam, uint8_t **out_buf, int *out_size,
     int *out_w, int *out_h, int *out_bottom_up, int *out_fmt);
+void dt_win_dshow_camera_get_stats(DTDShowCamera *cam, uint64_t *out_received,
+    uint64_t *out_dropped, int *out_use_callback);
 void dt_win_dshow_camera_close(DTDShowCamera *cam);
 
 #endif

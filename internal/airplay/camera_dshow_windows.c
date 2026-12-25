@@ -18,7 +18,11 @@ static const GUID dt_ds_CLSID_FilterGraph = {0xE436EBB3, 0x524F, 0x11CE, {0x9F, 
 static const GUID dt_ds_CLSID_CaptureGraphBuilder2 = {0xBF87B6E1, 0x8C27, 0x11D0, {0xB3, 0xF0, 0x00, 0xAA, 0x00, 0x37, 0x61, 0xC5}};
 static const GUID dt_ds_CLSID_SampleGrabber = {0xC1F400A0, 0x3F08, 0x11D3, {0x9F, 0x0B, 0x00, 0x60, 0x08, 0x03, 0x9E, 0x37}};
 static const GUID dt_ds_CLSID_NullRenderer = {0xC1F400A4, 0x3F08, 0x11D3, {0x9F, 0x0B, 0x00, 0x60, 0x08, 0x03, 0x9E, 0x37}};
+static const GUID dt_ds_IID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 static const GUID dt_ds_IID_ISampleGrabber = {0x6B652FFF, 0x11FE, 0x4FCE, {0x92, 0xAD, 0x02, 0x66, 0xB5, 0xD7, 0xC7, 0x8F}};
+static const GUID dt_ds_IID_ISampleGrabberCB = {0x0579154A, 0x2B53, 0x4994, {0xB0, 0xD0, 0xE7, 0x73, 0x14, 0x8E, 0xFF, 0x85}};
+
+#define DT_DS_MAX_FRAME_BYTES (64 * 1024 * 1024)
 
 static const GUID dt_ds_GUID_NULL = {0x00000000, 0x0000, 0x0000, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
 static const GUID dt_ds_MEDIATYPE_Video = {0x73646976, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
@@ -75,6 +79,25 @@ typedef struct DT_VIDEOINFOHEADER2_MIN {
     BITMAPINFOHEADER bmiHeader;
 } DT_VIDEOINFOHEADER2_MIN;
 
+typedef struct DT_ISampleGrabberCB DT_ISampleGrabberCB;
+
+typedef struct DT_ISampleGrabberCBVtbl {
+    BEGIN_INTERFACE
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(DT_ISampleGrabberCB *This, REFIID riid, void **ppvObject);
+    ULONG (STDMETHODCALLTYPE *AddRef)(DT_ISampleGrabberCB *This);
+    ULONG (STDMETHODCALLTYPE *Release)(DT_ISampleGrabberCB *This);
+    HRESULT (STDMETHODCALLTYPE *SampleCB)(DT_ISampleGrabberCB *This, double SampleTime, IMediaSample *pSample);
+    HRESULT (STDMETHODCALLTYPE *BufferCB)(DT_ISampleGrabberCB *This, double SampleTime, BYTE *pBuffer, long BufferLen);
+    END_INTERFACE
+} DT_ISampleGrabberCBVtbl;
+
+struct DT_ISampleGrabberCB {
+    const DT_ISampleGrabberCBVtbl *lpVtbl;
+    volatile LONG refcount;
+    CRITICAL_SECTION cs;
+    DTDShowCamera *cam;
+};
+
 struct DTDShowCamera {
     BOOL co_initialized;
     IGraphBuilder *graph;
@@ -84,13 +107,122 @@ struct DTDShowCamera {
     IBaseFilter *null_renderer;
     DT_ISampleGrabber *grabber;
     IMediaControl *control;
+    DT_ISampleGrabberCB *cb;
+    BOOL use_callback;
+    HANDLE frame_event;
+    CRITICAL_SECTION data_cs;
     int width;
     int height;
     int bottom_up;
     int pixel_format;
-    uint8_t *buf;
-    int buf_cap;
+    // Triple-buffer slots for lock-minimal callback delivery:
+    // producer owns write_idx, consumer owns read_idx, data_cs swaps with ready_idx.
+    // Fallback GetCurrentBuffer polling mode uses slot 0 only.
+    uint8_t *buf[3];
+    int buf_cap[3];
+    int slot_size[3];
+    int write_idx;
+    int ready_idx;
+    int read_idx;
+    BOOL ready_new;
+    uint64_t frames_received;
+    uint64_t frames_dropped;
 };
+
+static void dt_ds_cb_push_frame(DTDShowCamera *cam, const BYTE *pBuffer, long buffer_len) {
+    int w = cam->write_idx;
+    if ((int)buffer_len > cam->buf_cap[w]) {
+        uint8_t *next = realloc(cam->buf[w], (size_t)buffer_len);
+        if (!next) {
+            EnterCriticalSection(&cam->data_cs);
+            cam->frames_dropped++;
+            LeaveCriticalSection(&cam->data_cs);
+            return;
+        }
+        cam->buf[w] = next;
+        cam->buf_cap[w] = (int)buffer_len;
+    }
+    memcpy(cam->buf[w], pBuffer, (size_t)buffer_len);
+    cam->slot_size[w] = (int)buffer_len;
+
+    EnterCriticalSection(&cam->data_cs);
+    if (cam->ready_new) {
+        cam->frames_dropped++;
+    }
+    int prev_ready = cam->ready_idx;
+    cam->ready_idx = w;
+    cam->write_idx = prev_ready;
+    cam->ready_new = TRUE;
+    cam->frames_received++;
+    LeaveCriticalSection(&cam->data_cs);
+
+    if (cam->frame_event) {
+        SetEvent(cam->frame_event);
+    }
+}
+
+static HRESULT STDMETHODCALLTYPE dt_ds_cb_query_interface(DT_ISampleGrabberCB *This, REFIID riid, void **ppvObject) {
+    if (!ppvObject) return E_POINTER;
+    if (IsEqualGUID(riid, &dt_ds_IID_IUnknown) || IsEqualGUID(riid, &dt_ds_IID_ISampleGrabberCB)) {
+        *ppvObject = This;
+        InterlockedIncrement(&This->refcount);
+        return S_OK;
+    }
+    *ppvObject = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE dt_ds_cb_add_ref(DT_ISampleGrabberCB *This) {
+    return (ULONG)InterlockedIncrement(&This->refcount);
+}
+
+static ULONG STDMETHODCALLTYPE dt_ds_cb_release(DT_ISampleGrabberCB *This) {
+    LONG refs = InterlockedDecrement(&This->refcount);
+    if (refs == 0) {
+        DeleteCriticalSection(&This->cs);
+        free(This);
+    }
+    return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE dt_ds_cb_sample_cb(DT_ISampleGrabberCB *This, double SampleTime, IMediaSample *pSample) {
+    (void)This;
+    (void)SampleTime;
+    (void)pSample;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE dt_ds_cb_buffer_cb(DT_ISampleGrabberCB *This, double SampleTime, BYTE *pBuffer, long BufferLen) {
+    (void)SampleTime;
+    if (!pBuffer || BufferLen <= 0 || BufferLen > DT_DS_MAX_FRAME_BYTES) {
+        return S_OK;
+    }
+    EnterCriticalSection(&This->cs);
+    DTDShowCamera *cam = This->cam;
+    if (cam) {
+        dt_ds_cb_push_frame(cam, pBuffer, BufferLen);
+    }
+    LeaveCriticalSection(&This->cs);
+    return S_OK;
+}
+
+static const DT_ISampleGrabberCBVtbl dt_ds_cb_vtbl = {
+    dt_ds_cb_query_interface,
+    dt_ds_cb_add_ref,
+    dt_ds_cb_release,
+    dt_ds_cb_sample_cb,
+    dt_ds_cb_buffer_cb,
+};
+
+static DT_ISampleGrabberCB *dt_ds_cb_create(DTDShowCamera *cam) {
+    DT_ISampleGrabberCB *cb = calloc(1, sizeof(*cb));
+    if (!cb) return NULL;
+    cb->lpVtbl = &dt_ds_cb_vtbl;
+    cb->refcount = 1;
+    cb->cam = cam;
+    InitializeCriticalSection(&cb->cs);
+    return cb;
+}
 
 static char *dt_ds_utf16_to_utf8(const WCHAR *ws) {
     if (!ws) return NULL;
@@ -375,9 +507,21 @@ static void dt_ds_release_graph(DTDShowCamera *cam) {
         cam->control = NULL;
     }
     if (cam->grabber) {
+        if (cam->use_callback) {
+            cam->grabber->lpVtbl->SetCallback(cam->grabber, NULL, 1);
+        }
         cam->grabber->lpVtbl->Release(cam->grabber);
         cam->grabber = NULL;
     }
+    if (cam->cb) {
+        // Null out cam under cb->cs so any late/in-flight BufferCB cannot touch freed memory.
+        EnterCriticalSection(&cam->cb->cs);
+        cam->cb->cam = NULL;
+        LeaveCriticalSection(&cam->cb->cs);
+        cam->cb->lpVtbl->Release(cam->cb);
+        cam->cb = NULL;
+    }
+    cam->use_callback = FALSE;
     if (cam->null_renderer) {
         IBaseFilter_Release(cam->null_renderer);
         cam->null_renderer = NULL;
@@ -520,6 +664,11 @@ DTDShowCamera *dt_win_dshow_camera_open(const char *selector, int target_w, int 
     }
     cam->co_initialized = co_init;
     cam->pixel_format = -1;
+    cam->write_idx = 0;
+    cam->ready_idx = 1;
+    cam->read_idx = 2;
+    InitializeCriticalSection(&cam->data_cs);
+    cam->frame_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     // Prefer native uncompressed format (e.g. NV12 on OBS Virtual Camera) to avoid
     // broken system color-space converters that produce VFW_E_WRONG_STATE on RGB24.
@@ -533,6 +682,23 @@ DTDShowCamera *dt_win_dshow_camera_open(const char *selector, int target_w, int 
     if (cam->pixel_format < 0) {
         hr = E_FAIL;
         goto fail;
+    }
+
+    // Attach triple-buffered BufferCB callback to eliminate polling GetCurrentBuffer copies
+    // and skip redundant color conversion on unchanged frames. Fall back to polling if rejected.
+    cam->cb = dt_ds_cb_create(cam);
+    if (cam->cb) {
+        HRESULT cb_hr = cam->grabber->lpVtbl->SetCallback(cam->grabber, cam->cb, 1);
+        if (SUCCEEDED(cb_hr)) {
+            cam->grabber->lpVtbl->SetBufferSamples(cam->grabber, FALSE);
+            cam->use_callback = TRUE;
+        } else {
+            EnterCriticalSection(&cam->cb->cs);
+            cam->cb->cam = NULL;
+            LeaveCriticalSection(&cam->cb->cs);
+            cam->cb->lpVtbl->Release(cam->cb);
+            cam->cb = NULL;
+        }
     }
 
     hr = IGraphBuilder_QueryInterface(cam->graph, &dt_ds_IID_IMediaControl, (void **)&cam->control);
@@ -554,11 +720,51 @@ fail:
     return NULL;
 }
 
+int32_t dt_win_dshow_camera_wait_frame(DTDShowCamera *cam, uint32_t timeout_ms) {
+    if (!cam) return E_POINTER;
+    if (cam->use_callback && cam->frame_event) {
+        EnterCriticalSection(&cam->data_cs);
+        BOOL ready = cam->ready_new;
+        LeaveCriticalSection(&cam->data_cs);
+        if (ready) return S_OK;
+        DWORD w = WaitForSingleObject(cam->frame_event, (DWORD)timeout_ms);
+        return w == WAIT_OBJECT_0 ? S_OK : S_FALSE;
+    }
+    Sleep(timeout_ms < 5 ? (DWORD)timeout_ms : 5);
+    return S_FALSE;
+}
+
 int32_t dt_win_dshow_camera_read_frame(DTDShowCamera *cam, uint8_t **out_buf, int *out_size,
         int *out_w, int *out_h, int *out_bottom_up, int *out_fmt) {
     if (!cam || !cam->grabber) return E_POINTER;
     *out_buf = NULL;
     *out_size = 0;
+
+    if (cam->use_callback) {
+        EnterCriticalSection(&cam->data_cs);
+        if (!cam->ready_new) {
+            LeaveCriticalSection(&cam->data_cs);
+            return S_FALSE;
+        }
+        int prev_ready = cam->ready_idx;
+        cam->ready_idx = cam->read_idx;
+        cam->read_idx = prev_ready;
+        cam->ready_new = FALSE;
+        int idx = cam->read_idx;
+        int sz = cam->slot_size[idx];
+        LeaveCriticalSection(&cam->data_cs);
+
+        if (sz <= 0 || !cam->buf[idx]) {
+            return S_FALSE;
+        }
+        *out_buf = cam->buf[idx];
+        *out_size = sz;
+        *out_w = cam->width;
+        *out_h = cam->height;
+        *out_bottom_up = cam->bottom_up;
+        *out_fmt = cam->pixel_format;
+        return S_OK;
+    }
 
     long size = 0;
     HRESULT hr = cam->grabber->lpVtbl->GetCurrentBuffer(cam->grabber, &size, NULL);
@@ -566,22 +772,24 @@ int32_t dt_win_dshow_camera_read_frame(DTDShowCamera *cam, uint8_t **out_buf, in
         return S_FALSE;
     }
     if (FAILED(hr)) return hr;
+    if (size > DT_DS_MAX_FRAME_BYTES) return E_OUTOFMEMORY;
 
-    if ((int)size > cam->buf_cap) {
-        uint8_t *next = realloc(cam->buf, (size_t)size);
+    if ((int)size > cam->buf_cap[0]) {
+        uint8_t *next = realloc(cam->buf[0], (size_t)size);
         if (!next) return E_OUTOFMEMORY;
-        cam->buf = next;
-        cam->buf_cap = (int)size;
+        cam->buf[0] = next;
+        cam->buf_cap[0] = (int)size;
     }
 
     long copied = size;
-    hr = cam->grabber->lpVtbl->GetCurrentBuffer(cam->grabber, &copied, (long *)cam->buf);
+    hr = cam->grabber->lpVtbl->GetCurrentBuffer(cam->grabber, &copied, (long *)cam->buf[0]);
     if (hr == (HRESULT)0x80040227 || copied <= 0) {
         return S_FALSE;
     }
     if (FAILED(hr)) return hr;
 
-    *out_buf = cam->buf;
+    cam->frames_received++;
+    *out_buf = cam->buf[0];
     *out_size = (int)copied;
     *out_w = cam->width;
     *out_h = cam->height;
@@ -590,10 +798,33 @@ int32_t dt_win_dshow_camera_read_frame(DTDShowCamera *cam, uint8_t **out_buf, in
     return S_OK;
 }
 
+void dt_win_dshow_camera_get_stats(DTDShowCamera *cam, uint64_t *out_received,
+        uint64_t *out_dropped, int *out_use_callback) {
+    if (!cam) {
+        if (out_received) *out_received = 0;
+        if (out_dropped) *out_dropped = 0;
+        if (out_use_callback) *out_use_callback = 0;
+        return;
+    }
+    EnterCriticalSection(&cam->data_cs);
+    if (out_received) *out_received = cam->frames_received;
+    if (out_dropped) *out_dropped = cam->frames_dropped;
+    LeaveCriticalSection(&cam->data_cs);
+    if (out_use_callback) *out_use_callback = cam->use_callback ? 1 : 0;
+}
+
 void dt_win_dshow_camera_close(DTDShowCamera *cam) {
     if (!cam) return;
     dt_ds_release_graph(cam);
-    free(cam->buf);
+    if (cam->frame_event) {
+        CloseHandle(cam->frame_event);
+        cam->frame_event = NULL;
+    }
+    DeleteCriticalSection(&cam->data_cs);
+    for (int i = 0; i < 3; i++) {
+        free(cam->buf[i]);
+        cam->buf[i] = NULL;
+    }
     if (cam->co_initialized) CoUninitialize();
     free(cam);
 }

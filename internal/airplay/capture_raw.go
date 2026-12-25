@@ -9,13 +9,14 @@ import (
 // same complete-picture interface as RTP capture. Only this compatibility path
 // needs to discover frame boundaries from the elementary stream.
 type rawH264AccessUnitReader struct {
-	reader  io.Reader
-	parser  *h264Parser
-	buf     []byte
-	nals    [][]byte
-	readErr error
-	unit    []byte
-	hasVCL  bool
+	reader      io.Reader
+	parser      *h264Parser
+	buf         []byte
+	nals        [][]byte
+	readErr     error
+	unit        []byte
+	nextUnitCap int
+	hasVCL      bool
 }
 
 func newRawH264AccessUnitReader(reader io.Reader) *rawH264AccessUnitReader {
@@ -61,6 +62,13 @@ func (r *rawH264AccessUnitReader) ReadVideoAccessUnit() (VideoAccessUnit, error)
 		if len(r.unit)+4+len(raw) > maxVideoAccessUnitBytes {
 			return VideoAccessUnit{}, fmt.Errorf("raw H.264 access unit exceeds %d bytes", maxVideoAccessUnitBytes)
 		}
+		if r.unit == nil && r.nextUnitCap > 0 {
+			capHint := r.nextUnitCap
+			if need := 4 + len(raw); need > capHint {
+				capHint = need
+			}
+			r.unit = make([]byte, 0, capHint)
+		}
 		r.unit = append(r.unit, annexBLongStartCode[:]...)
 		r.unit = append(r.unit, raw...)
 		r.hasVCL = r.hasVCL || typ >= 1 && typ <= 5
@@ -69,6 +77,7 @@ func (r *rawH264AccessUnitReader) ReadVideoAccessUnit() (VideoAccessUnit, error)
 
 func (r *rawH264AccessUnitReader) takeUnit() VideoAccessUnit {
 	unit := VideoAccessUnit{AnnexB: r.unit}
+	r.nextUnitCap = predictNextAccessUnitCap(len(r.unit), r.nextUnitCap)
 	r.unit, r.hasVCL = nil, false
 	return unit
 }

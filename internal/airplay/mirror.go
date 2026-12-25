@@ -35,6 +35,8 @@ const (
 	failedMirrorSetupTeardownTimeout = 2 * time.Second
 	asyncPTPClockWaitTimeout         = 2 * time.Second
 	receiverVolumeRequestTimeout     = 3 * time.Second
+	videoDataSendBufferBytes         = 512 * 1024
+	videoStreamStatsInterval         = 5 * time.Second
 
 	airPlayDefaultVolumeDB = -20.0
 	airPlayQuietVolumeDB   = -27.0
@@ -413,7 +415,9 @@ type MirrorSession struct {
 	sessionURI  string // RTSP session URI for TEARDOWN
 
 	streamCipher       func([]byte) []byte // AES-CTR encryption
+	mirrorCipher       *mirrorCipher       // optional fast path for in-place encryption
 	chachaCipher       cipher.AEAD         // ChaCha20-Poly1305 AEAD (nil = use AES-CTR)
+	chachaBuf          []byte              // reusable ChaCha20-Poly1305 output buffer (guarded by dataMu)
 	chachaNonce        uint64              // per-frame nonce counter
 	frameSeq           uint32
 	lastFrameTimestamp uint64
@@ -1393,10 +1397,14 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		return nil, fmt.Errorf("connect data port %s: %w", dataAddr, err)
 	}
 	if tc, ok := dataConn.(*net.TCPConn); ok {
-		tc.SetNoDelay(true)
-		tc.SetWriteBuffer(64 * 1024)
+		if err := tc.SetNoDelay(true); err != nil {
+			dbg("[SETUP] SetNoDelay failed on %s: %v", dataAddr, err)
+		}
+		if err := tc.SetWriteBuffer(videoDataSendBufferBytes); err != nil {
+			dbg("[SETUP] SetWriteBuffer(%d) failed on %s: %v", videoDataSendBufferBytes, dataAddr, err)
+		}
 	}
-	dbg("[SETUP] data channel connected: %s (TCP_NODELAY, sndbuf=64K)", dataAddr)
+	dbg("[SETUP] data channel connected: %s (TCP_NODELAY, sndbuf=%dK)", dataAddr, videoDataSendBufferBytes/1024)
 
 	// Apple distinguishes an explicit 0 dB initial volume from an omitted
 	// initialVolume. When it is omitted, fetch the current stream value before
@@ -1524,6 +1532,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 			return nil, fmt.Errorf("stream cipher: %w", err)
 		}
 		session.streamCipher = mc.EncryptFrame
+		session.mirrorCipher = mc
 	}
 
 	// Set up audio stream if the receiver provided audio ports
@@ -1742,7 +1751,11 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 	packetizer := mirrorVideoPacketizer{codec: codec}
 	frameCount := 0
 	var lastMediaPTS time.Time
-	var lastProgress time.Time
+	statsStart := time.Now()
+	var statsFrames int
+	var statsBytes uint64
+	var statsWriteTotal, statsWriteMax, statsProcessTotal, statsAgeTotal time.Duration
+	var statsAgeSamples int
 	var maximumWriteDuration time.Duration
 	nextTransportSample := time.Now()
 	for {
@@ -1753,6 +1766,7 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 		}
 		unit, readErr := reader.ReadVideoAccessUnit()
 		if len(unit.AnnexB) != 0 {
+			processStarted := time.Now()
 			frame := packetizer.packetize(unit.AnnexB)
 			if packetizer.ready(frame) {
 				timestamp, timeline, ok := s.frameTimeAt(unit.PTS)
@@ -1773,16 +1787,30 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 					packetizer.configured()
 				}
 				payload := frame.payload
-				if s.streamCipher != nil {
+				if s.mirrorCipher != nil {
+					payload = s.mirrorCipher.EncryptFrameInto(payload, payload)
+				} else if s.streamCipher != nil {
 					payload = s.streamCipher(payload)
 				}
 				writeStarted := time.Now()
+				statsProcessTotal += writeStarted.Sub(processStarted)
 				if err := s.sendFrame(payload, frame.keyframe, timestamp, timeline); err != nil {
 					return fmt.Errorf("send %s frame: %w", codec, err)
 				}
 				writeEnded := time.Now()
-				if duration := writeEnded.Sub(writeStarted); duration > maximumWriteDuration {
-					maximumWriteDuration = duration
+				writeDuration := writeEnded.Sub(writeStarted)
+				if writeDuration > maximumWriteDuration {
+					maximumWriteDuration = writeDuration
+				}
+				statsWriteTotal += writeDuration
+				if writeDuration > statsWriteMax {
+					statsWriteMax = writeDuration
+				}
+				statsFrames++
+				statsBytes += uint64(len(payload))
+				if !unit.PTS.IsZero() {
+					statsAgeTotal += writeEnded.Sub(unit.PTS)
+					statsAgeSamples++
 				}
 				if capture.rate != nil && !writeEnded.Before(nextTransportSample) {
 					metrics := videoTransportMetrics{At: writeEnded}
@@ -1811,15 +1839,27 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 				if frameCount <= 12 {
 					dbg("[STREAM] %s frame %d key=%v bytes=%d", codec, frameCount, frame.keyframe, len(payload))
 				}
-				if time.Since(lastProgress) >= 5*time.Second {
-					if unit.PTS.IsZero() {
-						dbg("[STREAM] %s video progress: sent frame %d, source PTS unavailable", codec, frameCount)
+				if elapsed := writeEnded.Sub(statsStart); elapsed >= videoStreamStatsInterval {
+					fps := float64(statsFrames) / elapsed.Seconds()
+					kbps := float64(statsBytes*8) / 1000 / elapsed.Seconds()
+					avgWrite := statsWriteTotal / time.Duration(statsFrames)
+					avgProcess := statsProcessTotal / time.Duration(statsFrames)
+					if statsAgeSamples == 0 {
+						log.Printf("[STREAM] %s stats: fps=%.1f bitrate=%.0fkbps frames=%d avg_proc=%v avg_write=%v max_write=%v",
+							codec, fps, kbps, frameCount, avgProcess, avgWrite, statsWriteMax)
 					} else {
-						age := time.Since(unit.PTS)
-						dbg("[STREAM] %s video progress: sent frame %d, source age=%v local presentation slack=%v",
-							codec, frameCount, age, s.timestampBias-age)
+						avgAge := statsAgeTotal / time.Duration(statsAgeSamples)
+						log.Printf("[STREAM] %s stats: fps=%.1f bitrate=%.0fkbps frames=%d avg_proc=%v avg_write=%v max_write=%v avg_age=%v slack=%v",
+							codec, fps, kbps, frameCount, avgProcess, avgWrite, statsWriteMax, avgAge, s.timestampBias-avgAge)
 					}
-					lastProgress = time.Now()
+					statsStart = writeEnded
+					statsFrames = 0
+					statsBytes = 0
+					statsWriteTotal = 0
+					statsWriteMax = 0
+					statsProcessTotal = 0
+					statsAgeTotal = 0
+					statsAgeSamples = 0
 				}
 			}
 		}
@@ -1905,7 +1945,8 @@ func (p *h264Parser) pushAnnexB() [][]byte {
 		next := findStartCode(p.buf, start+3)
 		if next < 0 {
 			if start > 0 {
-				p.buf = append([]byte(nil), p.buf[start:]...)
+				n := copy(p.buf, p.buf[start:])
+				p.buf = p.buf[:n]
 			}
 			break
 		}
@@ -1913,6 +1954,9 @@ func (p *h264Parser) pushAnnexB() [][]byte {
 		nal := append([]byte(nil), p.buf[start:next]...)
 		out = append(out, nal)
 		p.buf = p.buf[next:]
+	}
+	if len(p.buf) == 0 {
+		p.buf = p.buf[:0]
 	}
 
 	return out
@@ -1950,32 +1994,42 @@ func hasStartCode(b []byte) bool {
 	return findStartCode(b, 0) >= 0
 }
 
+var annexBShortStartCode = [...]byte{0x00, 0x00, 0x01}
+
 func findStartCode(b []byte, from int) int {
 	if from < 0 {
 		from = 0
 	}
-	for i := from; i+3 < len(b); i++ {
-		if b[i] == 0x00 && b[i+1] == 0x00 {
-			if b[i+2] == 0x01 {
-				return i
-			}
-			if i+3 < len(b) && b[i+2] == 0x00 && b[i+3] == 0x01 {
-				return i
-			}
-		}
+	if from+3 >= len(b) {
+		return -1
 	}
-	return -1
+	idx := bytes.Index(b[from:], annexBShortStartCode[:])
+	if idx < 0 {
+		return -1
+	}
+	pos := from + idx
+	if pos+3 >= len(b) {
+		return -1
+	}
+	if pos > from && b[pos-1] == 0x00 {
+		return pos - 1
+	}
+	return pos
 }
 
 // splitAnnexBAccessUnit splits a complete, marker-delimited access unit. Unlike
 // h264Parser it can return the final NAL immediately because the RTP marker has
 // already established the end of the frame.
 func splitAnnexBAccessUnit(data []byte) [][]byte {
+	return splitAnnexBAccessUnitInto(data, nil)
+}
+
+func splitAnnexBAccessUnitInto(data []byte, dst [][]byte) [][]byte {
 	start := findStartCode(data, 0)
 	if start < 0 {
-		return nil
+		return dst[:0]
 	}
-	var nals [][]byte
+	nals := dst[:0]
 	for start >= 0 {
 		next := findStartCode(data, start+3)
 		if next < 0 {
@@ -2282,27 +2336,6 @@ func (s *MirrorSession) sendFrame(auData []byte, isKeyframe bool, networkTimesta
 	binary.LittleEndian.PutUint64(header[40:48], timelineID)
 
 	var framePayload []byte
-	if s.chachaCipher != nil {
-		// ChaCha20-Poly1305: encrypt with 128-byte header as AAD.
-		// Receiver uses chacha20_poly1305_init_64x64 (64-bit counter + 64-bit nonce).
-		// Go's IETF ChaCha20-Poly1305 uses 32-bit counter + 96-bit nonce.
-		// To make IETF state match 64x64: nonce = [0,0,0,0] + LE64(N)
-		// so state[13]=0, state[14]=N_lo, state[15]=N_hi (matching 64x64 layout).
-		var nonce [12]byte
-		binary.LittleEndian.PutUint64(nonce[4:], s.chachaNonce)
-		framePayload = s.chachaCipher.Seal(nil, nonce[:], auData, header[:])
-		if s.frameSeq <= 3 {
-			dbg("[CHACHA] nonce=%d nonce_hex=%02x plaintext_len=%d ciphertext_len=%d",
-				s.chachaNonce, nonce[:], len(auData), len(framePayload))
-			dbg("[CHACHA] plaintext[0:min(32)]=%02x", auData[:min(32, len(auData))])
-			dbg("[CHACHA] ciphertext[0:min(32)]=%02x", framePayload[:min(32, len(framePayload))])
-			dbg("[CHACHA] tag=%02x", framePayload[len(framePayload)-16:])
-		}
-		s.chachaNonce++
-	} else {
-		framePayload = auData
-	}
-
 	keyframeStr := "non-IDR"
 	if isKeyframe {
 		keyframeStr = "IDR"
@@ -2317,11 +2350,33 @@ func (s *MirrorSession) sendFrame(auData []byte, isKeyframe bool, networkTimesta
 			keyframeStr, s.frameSeq, len(auData), header[4], header[5], networkTimestamp)
 	}
 
+	writeStarted := time.Now()
+	s.dataMu.Lock()
+	if s.chachaCipher != nil {
+		// ChaCha20-Poly1305: encrypt with 128-byte header as AAD.
+		// Receiver uses chacha20_poly1305_init_64x64 (64-bit counter + 64-bit nonce).
+		// Go's IETF ChaCha20-Poly1305 uses 32-bit counter + 96-bit nonce.
+		// To make IETF state match 64x64: nonce = [0,0,0,0] + LE64(N)
+		// so state[13]=0, state[14]=N_lo, state[15]=N_hi (matching 64x64 layout).
+		var nonce [12]byte
+		binary.LittleEndian.PutUint64(nonce[4:], s.chachaNonce)
+		s.chachaBuf = s.chachaCipher.Seal(s.chachaBuf[:0], nonce[:], auData, header[:])
+		framePayload = s.chachaBuf
+		if s.frameSeq <= 3 {
+			dbg("[CHACHA] nonce=%d nonce_hex=%02x plaintext_len=%d ciphertext_len=%d",
+				s.chachaNonce, nonce[:], len(auData), len(framePayload))
+			dbg("[CHACHA] plaintext[0:min(32)]=%02x", auData[:min(32, len(auData))])
+			dbg("[CHACHA] ciphertext[0:min(32)]=%02x", framePayload[:min(32, len(framePayload))])
+			dbg("[CHACHA] tag=%02x", framePayload[len(framePayload)-16:])
+		}
+		s.chachaNonce++
+	} else {
+		framePayload = auData
+	}
+
 	// Use vectored I/O (writev) to send header + payload in a single syscall,
 	// avoiding a copy into a combined buffer.
 	bufs := net.Buffers{header[:], framePayload}
-	writeStarted := time.Now()
-	s.dataMu.Lock()
 	s.dataConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, err := bufs.WriteTo(s.dataConn)
 	writeEnded := time.Now()

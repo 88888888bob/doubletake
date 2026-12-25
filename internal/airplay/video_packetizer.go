@@ -12,6 +12,8 @@ type mirrorVideoPacketizer struct {
 	codec         VideoCodec
 	current, sent [3][]byte // VPS (HEVC only), SPS, PPS
 	primed        bool
+	payloadBuf    []byte
+	nalsBuf       [][]byte
 }
 
 type mirrorVideoFrame struct {
@@ -22,7 +24,13 @@ type mirrorVideoFrame struct {
 
 func (p *mirrorVideoPacketizer) packetize(annexB []byte) mirrorVideoFrame {
 	var frame mirrorVideoFrame
-	for _, wrapped := range splitAnnexBAccessUnit(annexB) {
+	p.nalsBuf = splitAnnexBAccessUnitInto(annexB, p.nalsBuf[:0])
+	if cap(p.payloadBuf) < len(annexB) {
+		p.payloadBuf = make([]byte, 0, len(annexB))
+	} else {
+		p.payloadBuf = p.payloadBuf[:0]
+	}
+	for _, wrapped := range p.nalsBuf {
 		raw := stripStartCode(wrapped)
 		if len(raw) == 0 {
 			continue
@@ -54,8 +62,9 @@ func (p *mirrorVideoPacketizer) packetize(annexB []byte) mirrorVideoFrame {
 			continue
 		}
 		// Preserve the encoder's sample, including SEI, in its original order.
-		frame.payload = appendAVCCNAL(frame.payload, raw)
+		p.payloadBuf = appendAVCCNAL(p.payloadBuf, raw)
 	}
+	frame.payload = p.payloadBuf
 	return frame
 }
 

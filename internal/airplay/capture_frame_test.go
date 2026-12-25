@@ -436,3 +436,20 @@ func TestRTPVideoAccessUnitReaderUntimedHEVCContinuation(t *testing.T) {
 		t.Fatalf("HEVC unit = %+v, want reassembled IDR with original PTS", unit)
 	}
 }
+
+func TestPredictNextAccessUnitCap(t *testing.T) {
+	if got := predictNextAccessUnitCap(100, 0); got != initialAccessUnitCapBytes {
+		t.Fatalf("tiny frame cap = %d, want floor %d", got, initialAccessUnitCapBytes)
+	}
+	if got := predictNextAccessUnitCap(100<<10, 0); got != 125<<10 {
+		t.Fatalf("100KiB frame cap = %d, want 125KiB", got)
+	}
+	if got := predictNextAccessUnitCap(4<<20, 0); got != maxPredictedAUCapBytes {
+		t.Fatalf("4MiB frame cap = %d, want ceiling %d", got, maxPredictedAUCapBytes)
+	}
+	// After a large keyframe hint, a small P-frame should decay gradually.
+	decayed := predictNextAccessUnitCap(16<<10, 400<<10)
+	if decayed <= 20<<10 || decayed >= 400<<10 {
+		t.Fatalf("decayed cap = %d, want strictly between 20KiB and 400KiB", decayed)
+	}
+}

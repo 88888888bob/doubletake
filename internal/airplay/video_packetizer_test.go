@@ -200,3 +200,53 @@ func TestStreamFramesEncodedVideoRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestFindStartCodeBoundaries(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		from int
+		want int
+	}{
+		{"empty", nil, 0, -1},
+		{"short 3-byte only no payload", []byte{0, 0, 1}, 0, -1},
+		{"3-byte start code", []byte{0, 0, 1, 0x65}, 0, 0},
+		{"4-byte start code", []byte{0, 0, 0, 1, 0x65}, 0, 0},
+		{"leading zeros before 4-byte", []byte{0xaa, 0, 0, 0, 0, 1, 0x65}, 0, 2},
+		{"from offset skips earlier", []byte{0, 0, 0, 1, 0x67, 0, 0, 1, 0x68}, 3, 5},
+		{"from offset stops at 3-byte boundary", []byte{0xaa, 0, 0, 1, 0x65}, 1, 1},
+		{"trailing 3 bytes ignored", []byte{0x65, 0, 0, 1}, 0, -1},
+		{"no match", []byte{0, 0, 2, 0, 0, 0, 3, 0xff}, 0, -1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := findStartCode(tt.data, tt.from); got != tt.want {
+				t.Fatalf("findStartCode(%x, %d) = %d, want %d", tt.data, tt.from, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestVideoPacketizerReusesBufferWithoutCrossFrameLeak(t *testing.T) {
+	p := mirrorVideoPacketizer{codec: VideoCodecH264}
+	idr := joinAnnexBNALs([]byte{0x67, 0x42}, []byte{0x68, 0xce}, []byte{0x65, 0xaa, 0xbb, 0xcc, 0xdd})
+	f1 := p.packetize(idr)
+	if !f1.keyframe || !p.ready(f1) {
+		t.Fatalf("first frame = %+v, want ready keyframe", f1)
+	}
+	want1 := receiverTestAVCC([]byte{0x65, 0xaa, 0xbb, 0xcc, 0xdd})
+	if !bytes.Equal(f1.payload, want1) {
+		t.Fatalf("frame 1 = %x, want %x", f1.payload, want1)
+	}
+	p.configured()
+
+	nonIDR := joinAnnexBNALs([]byte{0x41, 0x11})
+	f2 := p.packetize(nonIDR)
+	if f2.keyframe || !p.ready(f2) {
+		t.Fatalf("second frame = %+v, want ready non-keyframe", f2)
+	}
+	want2 := receiverTestAVCC([]byte{0x41, 0x11})
+	if !bytes.Equal(f2.payload, want2) {
+		t.Fatalf("frame 2 = %x, want %x", f2.payload, want2)
+	}
+}
