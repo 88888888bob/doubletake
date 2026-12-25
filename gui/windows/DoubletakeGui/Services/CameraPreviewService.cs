@@ -363,6 +363,7 @@ public sealed class CameraPreviewService : IDisposable
                     {
                         rawBuffer = new byte[bufSize];
                         Marshal.FreeHGlobal(unmanagedRaw);
+                        unmanagedRaw = IntPtr.Zero;
                         unmanagedRaw = Marshal.AllocHGlobal(bufSize);
                         prevRawLen = 0;
                     }
@@ -414,7 +415,7 @@ public sealed class CameraPreviewService : IDisposable
                                 }
                             }
 
-                            if (prevRawBuffer.Length < copied)
+                            if (prevRawBuffer.Length < rawBuffer.Length)
                             {
                                 prevRawBuffer = new byte[rawBuffer.Length];
                             }
@@ -456,7 +457,11 @@ public sealed class CameraPreviewService : IDisposable
             }
             finally
             {
-                Marshal.FreeHGlobal(unmanagedRaw);
+                if (unmanagedRaw != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(unmanagedRaw);
+                    unmanagedRaw = IntPtr.Zero;
+                }
                 ClearFramePool();
             }
         }
