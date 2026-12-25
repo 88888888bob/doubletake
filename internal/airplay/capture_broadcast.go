@@ -3,6 +3,7 @@ package airplay
 import (
 	"errors"
 	"io"
+	"log"
 	"sync"
 	"time"
 )
@@ -28,6 +29,8 @@ const (
 	// Source shutdown normally races with consumers draining their last few
 	// buffers. Do not let a receiver that stopped reading keep Run alive forever.
 	broadcastSinkDrainTimeout = 2 * time.Second
+
+	broadcastStatsInterval = 5 * time.Second
 )
 
 var errBroadcastSinkBacklog = errors.New("broadcast sink backlog limit exceeded")
@@ -64,7 +67,8 @@ type BroadcastCapture struct {
 
 	drainTimeout time.Duration
 
-	sinks []*BroadcastSink
+	sinks         []*BroadcastSink
+	dispatchSinks []*BroadcastSink
 }
 
 // BroadcastSink is a reader end of a BroadcastCapture. It satisfies the same
@@ -76,10 +80,12 @@ type BroadcastSink struct {
 	mu   sync.Mutex
 	cond *sync.Cond
 
-	queue       [][]byte
-	frameQueue  []VideoAccessUnit
-	headOffset  int
-	queuedBytes int
+	queue             [][]byte
+	queueBacking      [][]byte
+	frameQueue        []VideoAccessUnit
+	frameQueueBacking []VideoAccessUnit
+	headOffset        int
+	queuedBytes       int
 	// queuedFrameDuration is a nominal sample-duration sum. It deliberately does
 	// not use the PTS span: source-frame dropping makes that span discontinuous.
 	queuedFrameDuration time.Duration
@@ -238,12 +244,7 @@ func (bc *BroadcastCapture) Run() error {
 		n, readErr := bc.src.Read(buf)
 		if n > 0 {
 			bc.mu.Lock()
-			sinks := make([]*BroadcastSink, 0, len(bc.sinks))
-			for _, sink := range bc.sinks {
-				if sink.startSequence <= sequence {
-					sinks = append(sinks, sink)
-				}
-			}
+			sinks := bc.snapshotSinksLocked(sequence)
 			bc.mu.Unlock()
 
 			if len(sinks) > 0 {
@@ -266,10 +267,22 @@ func (bc *BroadcastCapture) Run() error {
 	}
 }
 
+func (bc *BroadcastCapture) snapshotSinksLocked(sequence uint64) []*BroadcastSink {
+	bc.dispatchSinks = bc.dispatchSinks[:0]
+	for _, sink := range bc.sinks {
+		if sink.startSequence <= sequence {
+			bc.dispatchSinks = append(bc.dispatchSinks, sink)
+		}
+	}
+	return bc.dispatchSinks
+}
+
 // runFrames preserves access-unit boundaries and capture PTS while sharing one
 // encoder between receivers. Reserving the sequence before the blocking read
 // gives late sinks the same clean next-frame cutover as the byte path.
 func (bc *BroadcastCapture) runFrames() error {
+	statsStart := time.Now()
+	var statsFrames, statsBytes, statsDropped uint64
 	for {
 		bc.mu.Lock()
 		bc.sequence++
@@ -279,20 +292,30 @@ func (bc *BroadcastCapture) runFrames() error {
 		frame, readErr := bc.src.ReadVideoAccessUnit()
 		if len(frame.AnnexB) > 0 {
 			bc.mu.Lock()
-			sinks := make([]*BroadcastSink, 0, len(bc.sinks))
-			for _, sink := range bc.sinks {
-				if sink.startSequence <= sequence {
-					sinks = append(sinks, sink)
-				}
-			}
+			sinks := bc.snapshotSinksLocked(sequence)
 			bc.mu.Unlock()
 
 			for _, sink := range sinks {
 				if err := sink.enqueueFrame(frame); err != nil {
 					// enqueueFrame already published any terminal backlog error
 					// under the sink lock; removal only detaches it from fan-out.
+					statsDropped++
+					log.Printf("[BROADCAST] detached slow sink (seq=%d active=%d): %v", sequence, len(sinks), err)
 					bc.RemoveSink(sink)
 				}
+			}
+			statsFrames++
+			statsBytes += uint64(len(frame.AnnexB))
+			if now := time.Now(); now.Sub(statsStart) >= broadcastStatsInterval {
+				elapsed := now.Sub(statsStart).Seconds()
+				if elapsed > 0 {
+					log.Printf("[BROADCAST] stats: fps=%.1f frames=%d bytes=%d sinks=%d dropped_sinks=%d",
+						float64(statsFrames)/elapsed, statsFrames, statsBytes, len(sinks), statsDropped)
+				}
+				statsStart = now
+				statsFrames = 0
+				statsBytes = 0
+				statsDropped = 0
 			}
 		}
 		if readErr != nil {
@@ -384,7 +407,17 @@ func (s *BroadcastSink) enqueue(p []byte) error {
 		}
 		break
 	}
+	if len(s.queue) == cap(s.queue) && len(s.queue) < cap(s.queueBacking) {
+		n := copy(s.queueBacking, s.queue)
+		for i := n; i < len(s.queueBacking); i++ {
+			s.queueBacking[i] = nil
+		}
+		s.queue = s.queueBacking[:n]
+	}
 	s.queue = append(s.queue, p)
+	if cap(s.queue) > cap(s.queueBacking) {
+		s.queueBacking = s.queue
+	}
 	s.queuedBytes += len(p)
 	s.cond.Signal()
 	return nil
@@ -432,7 +465,17 @@ func (s *BroadcastSink) enqueueFrame(frame VideoAccessUnit) error {
 		}
 		break
 	}
+	if len(s.frameQueue) == cap(s.frameQueue) && len(s.frameQueue) < cap(s.frameQueueBacking) {
+		n := copy(s.frameQueueBacking, s.frameQueue)
+		for i := n; i < len(s.frameQueueBacking); i++ {
+			s.frameQueueBacking[i].AnnexB = nil
+		}
+		s.frameQueue = s.frameQueueBacking[:n]
+	}
 	s.frameQueue = append(s.frameQueue, frame)
+	if cap(s.frameQueue) > cap(s.frameQueueBacking) {
+		s.frameQueueBacking = s.frameQueue
+	}
 	s.queuedBytes += len(frame.AnnexB)
 	s.queuedFrameDuration += s.frameDuration
 	s.cond.Signal()
@@ -475,10 +518,12 @@ func (s *BroadcastSink) abortLocked(err error) {
 			s.queue[i] = nil
 		}
 		s.queue = nil
+		s.queueBacking = nil
 		for i := range s.frameQueue {
 			s.frameQueue[i].AnnexB = nil
 		}
 		s.frameQueue = nil
+		s.frameQueueBacking = nil
 		s.headOffset = 0
 		s.queuedBytes = 0
 		s.queuedFrameDuration = 0
@@ -522,9 +567,15 @@ func (s *BroadcastSink) Read(p []byte) (int, error) {
 		s.queue[0] = nil
 		s.queue = s.queue[1:]
 		s.headOffset = 0
-		s.cond.Broadcast()
+		if s.blockedProducers > 0 {
+			s.cond.Broadcast()
+		}
 		if len(s.queue) == 0 {
-			s.queue = nil
+			if cap(s.queueBacking) > 0 {
+				s.queue = s.queueBacking[:0]
+			} else {
+				s.queue = nil
+			}
 			if s.inputClosed {
 				s.closeDoneLocked()
 				return n, nil
@@ -560,9 +611,15 @@ func (s *BroadcastSink) ReadVideoAccessUnit() (VideoAccessUnit, error) {
 	}
 	// Wake a single-destination producer waiting to hand off the next complete
 	// AU. Broadcast is intentional because Close/finish share this condition.
-	s.cond.Broadcast()
+	if s.blockedProducers > 0 {
+		s.cond.Broadcast()
+	}
 	if len(s.frameQueue) == 0 {
-		s.frameQueue = nil
+		if cap(s.frameQueueBacking) > 0 {
+			s.frameQueue = s.frameQueueBacking[:0]
+		} else {
+			s.frameQueue = nil
+		}
 		if s.inputClosed && len(s.queue) == 0 {
 			s.closeDoneLocked()
 			return frame, nil

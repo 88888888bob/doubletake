@@ -1,6 +1,7 @@
 package airplay
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -11,6 +12,9 @@ const (
 	rtpVideoPayloadType       = 96
 	onvifRTPHeaderProfile     = 0xabac
 	maxVideoAccessUnitBytes   = 16 << 20
+	rtpReadBufferBytes        = 64 << 10
+	initialAccessUnitCapBytes = 16 << 10
+	maxPredictedAUCapBytes    = 1 << 20
 	ntpFractionalSecondScale  = uint64(1) << 32
 	annexBLongStartCodeLength = 4
 )
@@ -32,10 +36,12 @@ type videoAccessUnitReader interface {
 }
 
 type rtpVideoAccessUnitReader struct {
-	reader io.Reader
-	now    func() time.Time
-	codec  VideoCodec
-	packet []byte
+	reader            io.Reader
+	br                *bufio.Reader
+	now               func() time.Time
+	codec             VideoCodec
+	packet            []byte
+	nextAccessUnitCap int
 
 	maxAccessUnitBytes int
 	haveSequence       bool
@@ -123,6 +129,7 @@ func (r *rtpVideoAccessUnitReader) ReadVideoAccessUnit() (VideoAccessUnit, error
 		// wall-clock adjustments.
 		pts := now.Add(wallPTS.Sub(now))
 		accessUnit := r.accessUnit
+		r.nextAccessUnitCap = predictNextAccessUnitCap(len(accessUnit), r.nextAccessUnitCap)
 		r.accessUnit = nil
 		r.haveAccessUnitTimestamp = false
 		return VideoAccessUnit{AnnexB: accessUnit, PTS: pts}, nil
@@ -196,10 +203,11 @@ func (r *rtpVideoAccessUnitReader) acceptHEVCFU(payload []byte) error {
 		r.fragmentActive = true
 		r.fragmentType = fragmentType
 		r.hevcFragmentHeader = reconstructed
-		if err := r.appendAccessUnitBytes(annexBLongStartCode[:]); err != nil {
-			return err
-		}
-		if err := r.appendAccessUnitBytes(reconstructed[:]); err != nil {
+		var header [6]byte
+		copy(header[:4], annexBLongStartCode[:])
+		header[4] = reconstructed[0]
+		header[5] = reconstructed[1]
+		if err := r.appendAccessUnitBytes(header[:]); err != nil {
 			return err
 		}
 		return r.appendAccessUnitBytes(payload[3:])
@@ -223,8 +231,11 @@ func (r *rtpVideoAccessUnitReader) readRFC4571Packet() ([]byte, error) {
 	if r.reader == nil {
 		return nil, fmt.Errorf("RTP video: nil capture reader")
 	}
+	if r.br == nil {
+		r.br = bufio.NewReaderSize(r.reader, rtpReadBufferBytes)
+	}
 	var lengthBytes [2]byte
-	if _, err := io.ReadFull(r.reader, lengthBytes[:]); err != nil {
+	if _, err := io.ReadFull(r.br, lengthBytes[:]); err != nil {
 		if err == io.ErrUnexpectedEOF {
 			return nil, fmt.Errorf("RTP video: truncated RFC4571 length: %w", err)
 		}
@@ -239,7 +250,7 @@ func (r *rtpVideoAccessUnitReader) readRFC4571Packet() ([]byte, error) {
 	} else {
 		r.packet = r.packet[:length]
 	}
-	if _, err := io.ReadFull(r.reader, r.packet); err != nil {
+	if _, err := io.ReadFull(r.br, r.packet); err != nil {
 		return nil, fmt.Errorf("RTP video: truncated RFC4571 packet: %w", err)
 	}
 	return r.packet, nil
@@ -429,10 +440,10 @@ func (r *rtpVideoAccessUnitReader) acceptFUA(payload []byte) error {
 		r.fragmentActive = true
 		r.fragmentIndicator = indicator
 		r.fragmentType = fragmentType
-		if err := r.appendAccessUnitBytes(annexBLongStartCode[:]); err != nil {
-			return err
-		}
-		if err := r.appendAccessUnitBytes([]byte{indicator | fragmentType}); err != nil {
+		var header [5]byte
+		copy(header[:4], annexBLongStartCode[:])
+		header[4] = indicator | fragmentType
+		if err := r.appendAccessUnitBytes(header[:]); err != nil {
 			return err
 		}
 		return r.appendAccessUnitBytes(payload[2:])
@@ -471,8 +482,43 @@ func (r *rtpVideoAccessUnitReader) appendAccessUnitBytes(data []byte) error {
 	if len(data) > limit-len(r.accessUnit) {
 		return fmt.Errorf("RTP video: access unit exceeds %d bytes", limit)
 	}
+	if r.accessUnit == nil && len(data) > 0 {
+		capHint := r.nextAccessUnitCap
+		if capHint <= 0 {
+			capHint = initialAccessUnitCapBytes
+		}
+		if capHint > limit {
+			capHint = limit
+		}
+		if len(data) > capHint {
+			capHint = len(data)
+		}
+		r.accessUnit = make([]byte, 0, capHint)
+	}
 	r.accessUnit = append(r.accessUnit, data...)
 	return nil
+}
+
+// predictNextAccessUnitCap computes an allocation hint for the next encoded
+// picture so most frames complete in a single allocation without over-retaining
+// capacity after an occasional IDR burst.
+func predictNextAccessUnitCap(lastLen, prevCap int) int {
+	if lastLen <= 0 {
+		return prevCap
+	}
+	target := lastLen + lastLen/4
+	if target < initialAccessUnitCapBytes {
+		target = initialAccessUnitCapBytes
+	}
+	if target > maxPredictedAUCapBytes {
+		target = maxPredictedAUCapBytes
+	}
+	if prevCap > target {
+		// Decay gradually so occasional keyframes do not permanently bloat every
+		// subsequent P-frame allocation.
+		return (prevCap*3 + target) / 4
+	}
+	return target
 }
 
 func timeFromNTP(timestamp uint64) time.Time {
