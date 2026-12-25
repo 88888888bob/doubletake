@@ -408,15 +408,16 @@ func (s *BroadcastSink) enqueue(p []byte) error {
 		break
 	}
 	if len(s.queue) == cap(s.queue) && len(s.queue) < cap(s.queueBacking) {
-		n := copy(s.queueBacking, s.queue)
-		for i := n; i < len(s.queueBacking); i++ {
-			s.queueBacking[i] = nil
+		backing := s.queueBacking[:cap(s.queueBacking)]
+		n := copy(backing, s.queue)
+		for i := n; i < len(backing); i++ {
+			backing[i] = nil
 		}
-		s.queue = s.queueBacking[:n]
+		s.queue = backing[:n]
 	}
 	s.queue = append(s.queue, p)
 	if cap(s.queue) > cap(s.queueBacking) {
-		s.queueBacking = s.queue
+		s.queueBacking = s.queue[:cap(s.queue)]
 	}
 	s.queuedBytes += len(p)
 	s.cond.Signal()
@@ -466,15 +467,16 @@ func (s *BroadcastSink) enqueueFrame(frame VideoAccessUnit) error {
 		break
 	}
 	if len(s.frameQueue) == cap(s.frameQueue) && len(s.frameQueue) < cap(s.frameQueueBacking) {
-		n := copy(s.frameQueueBacking, s.frameQueue)
-		for i := n; i < len(s.frameQueueBacking); i++ {
-			s.frameQueueBacking[i].AnnexB = nil
+		backing := s.frameQueueBacking[:cap(s.frameQueueBacking)]
+		n := copy(backing, s.frameQueue)
+		for i := n; i < len(backing); i++ {
+			backing[i].AnnexB = nil
 		}
-		s.frameQueue = s.frameQueueBacking[:n]
+		s.frameQueue = backing[:n]
 	}
 	s.frameQueue = append(s.frameQueue, frame)
 	if cap(s.frameQueue) > cap(s.frameQueueBacking) {
-		s.frameQueueBacking = s.frameQueue
+		s.frameQueueBacking = s.frameQueue[:cap(s.frameQueue)]
 	}
 	s.queuedBytes += len(frame.AnnexB)
 	s.queuedFrameDuration += s.frameDuration

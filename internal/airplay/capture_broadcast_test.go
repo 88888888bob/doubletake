@@ -956,3 +956,69 @@ func TestBroadcastCaptureClosesSinkAddedAfterSourceStops(t *testing.T) {
 		t.Fatal("sink added after capture stop remained open")
 	}
 }
+
+func TestBroadcastSinkCompactsBackingWithoutDroppingItems(t *testing.T) {
+	t.Run("bytes", func(t *testing.T) {
+		sink := newBroadcastSink(nil)
+		defer sink.Close()
+		// Grow backing past 1 element, fill it to capacity, pop one from the
+		// head so cap(queue) shrinks while cap(queueBacking) retains the slot,
+		// then enqueue again to force compaction across full backing capacity.
+		for i := byte(1); i <= 4; i++ {
+			if err := sink.enqueue([]byte{i}); err != nil {
+				t.Fatalf("enqueue %d: %v", i, err)
+			}
+		}
+		buf := make([]byte, 1)
+		if _, err := sink.Read(buf); err != nil || buf[0] != 1 {
+			t.Fatalf("first read = (%v, %v), want (1, nil)", buf, err)
+		}
+		if err := sink.enqueue([]byte{5}); err != nil {
+			t.Fatalf("enqueue 5: %v", err)
+		}
+		// Force compaction explicitly with a larger live queue than len=1 backing.
+		sink.mu.Lock()
+		sink.queueBacking = sink.queueBacking[:1]
+		sink.mu.Unlock()
+		for i := byte(6); i <= 9; i++ {
+			if err := sink.enqueue([]byte{i}); err != nil {
+				t.Fatalf("enqueue %d: %v", i, err)
+			}
+			if _, err := sink.Read(buf); err != nil || buf[0] != i-4 {
+				t.Fatalf("read after %d = (%v, %v), want (%d, nil)", i, buf, err, i-4)
+			}
+		}
+		for want := byte(6); want <= 9; want++ {
+			if _, err := sink.Read(buf); err != nil || buf[0] != want {
+				t.Fatalf("drain got (%v, %v), want (%d, nil)", buf, err, want)
+			}
+		}
+	})
+
+	t.Run("frames", func(t *testing.T) {
+		sink := newBroadcastSink(nil)
+		defer sink.Close()
+		sink.maxFrameQueueDuration = time.Second
+		for i := byte(1); i <= 4; i++ {
+			if err := sink.enqueueFrame(VideoAccessUnit{AnnexB: []byte{i}}); err != nil {
+				t.Fatalf("enqueueFrame %d: %v", i, err)
+			}
+		}
+		got, err := sink.ReadVideoAccessUnit()
+		if err != nil || !bytes.Equal(got.AnnexB, []byte{1}) {
+			t.Fatalf("first frame = (%x, %v), want (01, nil)", got.AnnexB, err)
+		}
+		sink.mu.Lock()
+		sink.frameQueueBacking = sink.frameQueueBacking[:1]
+		sink.mu.Unlock()
+		if err := sink.enqueueFrame(VideoAccessUnit{AnnexB: []byte{5}}); err != nil {
+			t.Fatalf("enqueueFrame 5: %v", err)
+		}
+		for want := byte(2); want <= 5; want++ {
+			got, err := sink.ReadVideoAccessUnit()
+			if err != nil || !bytes.Equal(got.AnnexB, []byte{want}) {
+				t.Fatalf("drain frame = (%x, %v), want (%02x, nil)", got.AnnexB, err, want)
+			}
+		}
+	})
+}
