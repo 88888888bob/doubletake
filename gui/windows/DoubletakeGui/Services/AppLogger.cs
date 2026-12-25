@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Text;
@@ -14,6 +15,9 @@ public sealed class AppLogger
     private const int MaxUiLogEntries = 500;
     private readonly object _fileLock = new();
     private readonly Dispatcher? _uiDispatcher;
+    private readonly ConcurrentQueue<string> _pendingUiEntries = new();
+    private int _uiFlushScheduled;
+    private int _clearPending;
 
     public string LogDirectory { get; }
     public string LogFilePath { get; }
@@ -74,12 +78,18 @@ public sealed class AppLogger
 
     public void ClearUiEntries()
     {
+        while (_pendingUiEntries.TryDequeue(out _))
+        {
+        }
+
         if (_uiDispatcher is not null && !_uiDispatcher.CheckAccess())
         {
-            _uiDispatcher.BeginInvoke(ClearUiEntries);
+            Interlocked.Exchange(ref _clearPending, 1);
+            ScheduleUiFlush();
             return;
         }
 
+        Interlocked.Exchange(ref _clearPending, 0);
         Entries.Clear();
         Info("日志视图已清空");
     }
@@ -134,16 +144,73 @@ public sealed class AppLogger
             return;
         }
 
-        if (!_uiDispatcher.CheckAccess())
+        _pendingUiEntries.Enqueue(line);
+        ScheduleUiFlush();
+    }
+
+    private void ScheduleUiFlush()
+    {
+        if (_uiDispatcher is null || _uiDispatcher.HasShutdownStarted || _uiDispatcher.HasShutdownFinished)
         {
-            _uiDispatcher.BeginInvoke(() => AppendUiEntry(line));
             return;
         }
 
-        Entries.Add(line);
-        while (Entries.Count > MaxUiLogEntries)
+        if (Interlocked.CompareExchange(ref _uiFlushScheduled, 1, 0) != 0)
         {
-            Entries.RemoveAt(0);
+            return;
+        }
+
+        try
+        {
+            // 以 Background 优先级批量刷新日志，避免高频日志抢占预览帧 Render 优先级
+            _uiDispatcher.BeginInvoke(DispatcherPriority.Background, new Action(FlushUiEntries));
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _uiFlushScheduled, 0);
+        }
+    }
+
+    private void FlushUiEntries()
+    {
+        try
+        {
+            if (Interlocked.Exchange(ref _clearPending, 0) == 1)
+            {
+                Entries.Clear();
+            }
+
+            var batch = new List<string>();
+            while (_pendingUiEntries.TryDequeue(out var entry))
+            {
+                batch.Add(entry);
+            }
+
+            if (batch.Count == 0)
+            {
+                return;
+            }
+
+            var startIndex = batch.Count > MaxUiLogEntries ? batch.Count - MaxUiLogEntries : 0;
+            var addCount = batch.Count - startIndex;
+            var overflow = Entries.Count + addCount - MaxUiLogEntries;
+            for (var i = 0; i < overflow && Entries.Count > 0; i++)
+            {
+                Entries.RemoveAt(0);
+            }
+
+            for (var i = startIndex; i < batch.Count; i++)
+            {
+                Entries.Add(batch[i]);
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _uiFlushScheduled, 0);
+            if (!_pendingUiEntries.IsEmpty || Volatile.Read(ref _clearPending) == 1)
+            {
+                ScheduleUiFlush();
+            }
         }
     }
 }

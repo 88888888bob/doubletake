@@ -1,7 +1,9 @@
 using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using DoubletakeGui.Models;
 using DoubletakeGui.Services;
 using DoubletakeGui.ViewModels;
@@ -13,6 +15,7 @@ namespace DoubletakeGui;
 public partial class MainWindow : Window
 {
     private readonly MainViewModel _viewModel;
+    private int _logScrollPending;
 
     public MainWindow(MainViewModel viewModel)
     {
@@ -34,6 +37,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            _viewModel.LogEntries.CollectionChanged -= OnLogEntriesChanged;
             _viewModel.SetWindowMinimized(true);
         };
     }
@@ -121,9 +125,29 @@ public partial class MainWindow : Window
 
     private void OnLogEntriesChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        if (e.Action == NotifyCollectionChangedAction.Add && LogTextBox.SelectionLength == 0)
+        if (e.Action != NotifyCollectionChangedAction.Add || !LogExpander.IsExpanded || LogTextBox.SelectionLength != 0)
         {
-            LogTextBox.ScrollToEnd();
+            return;
         }
+
+        if (Interlocked.CompareExchange(ref _logScrollPending, 1, 0) != 0)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            try
+            {
+                if (LogExpander.IsExpanded && LogTextBox.SelectionLength == 0)
+                {
+                    LogTextBox.ScrollToEnd();
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _logScrollPending, 0);
+            }
+        }));
     }
 }

@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -21,12 +22,16 @@ public sealed class MainViewModel : ViewModelBase
 {
     private const double MinVolumeDb = -30.0;
     private const double MaxVolumeDb = 0.0;
+    private const long PreviewStatsLogIntervalMs = 5000;
+
+    private sealed record PendingPreviewFrame(byte[] Data, int Width, int Height, int Stride, int Generation);
 
     private readonly AppLogger _logger;
     private readonly SettingsStore _settingsStore;
     private readonly DoubletakeCliService _cli;
     private readonly CameraPreviewService _cameraPreview;
     private readonly DispatcherTimer _pollTimer;
+    private readonly DispatcherTimer _logRefreshTimer;
     private readonly SemaphoreSlim _pollSemaphore = new(1, 1);
     private readonly HashSet<string> _promptedPinTargets = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<DeviceInfo> _allDevices = [];
@@ -51,6 +56,12 @@ public sealed class MainViewModel : ViewModelBase
     private string _lastCamerasSignature = string.Empty;
     private string _lastMicsSignature = string.Empty;
     private string _lastDevicesSignature = string.Empty;
+    private string _lastStreamsSignature = string.Empty;
+    private string _lastDaemonStateText = string.Empty;
+    private bool _isLogExpanded;
+    private bool _logTextDirty;
+    private string _logText = string.Empty;
+    private bool _lastHasLogEntries;
     private int _volumePercent = 80;
     private string _videoSourceMode = "display";
     private string _audioSourceMode = "monitor";
@@ -62,8 +73,17 @@ public sealed class MainViewModel : ViewModelBase
     private bool _debugLogging;
     private bool _suppressSave;
     private WriteableBitmap? _cameraPreviewFrame;
-    private CameraFrameEventArgs? _pendingPreviewFrame;
+    private PendingPreviewFrame? _pendingPreviewFrame;
     private int _previewRenderScheduled;
+    private volatile bool _canAcceptPreviewFrames;
+    private bool _hasActiveCameraStream;
+    private int _previewFrameWidth;
+    private int _previewFrameHeight;
+    private long _previewRenderedFrames;
+    private long _previewDroppedFrames;
+    private long _previewRenderTotalTicks;
+    private long _previewRenderMaxTicks;
+    private long _previewStatsWindowStartTicks;
     private bool _isCameraPreviewEnabled = true;
     private bool _isCameraPreviewActive;
     private bool _isCameraPreviewMirrored;
@@ -80,7 +100,29 @@ public sealed class MainViewModel : ViewModelBase
     public ObservableCollection<DeviceInfo> Devices { get; } = [];
     public ObservableCollection<StreamInfo> Streams { get; } = [];
     public ObservableCollection<string> LogEntries => _logger.Entries;
-    public string LogText => string.Join(Environment.NewLine, _logger.Entries);
+    public string LogText => _logText;
+
+    public bool IsLogExpanded
+    {
+        get => _isLogExpanded;
+        set
+        {
+            if (SetProperty(ref _isLogExpanded, value))
+            {
+                if (value)
+                {
+                    if (_logTextDirty)
+                    {
+                        RebuildLogTextNow();
+                    }
+                }
+                else
+                {
+                    _logRefreshTimer.Stop();
+                }
+            }
+        }
+    }
 
     public event Func<CredentialPromptRequest, Task<string?>>? CredentialRequested;
     public event Func<DeviceInfo, string?>? RenameDeviceRequested;
@@ -544,10 +586,35 @@ public sealed class MainViewModel : ViewModelBase
         OpenLogFolderCommand = new RelayCommand(OpenLogFolder);
         ToggleCameraPreviewCommand = new RelayCommand(() => IsCameraPreviewEnabled = !IsCameraPreviewEnabled);
 
+        _logRefreshTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(200)
+        };
+        _logRefreshTimer.Tick += (_, _) =>
+        {
+            _logRefreshTimer.Stop();
+            if (_isLogExpanded && _logTextDirty)
+            {
+                RebuildLogTextNow();
+            }
+        };
+
+        _logTextDirty = _logger.Entries.Count > 0;
+        _lastHasLogEntries = _logTextDirty;
         _logger.Entries.CollectionChanged += (_, _) =>
         {
-            OnPropertyChanged(nameof(LogText));
-            CopyLogsCommand.RaiseCanExecuteChanged();
+            var hasEntries = _logger.Entries.Count > 0;
+            if (hasEntries != _lastHasLogEntries)
+            {
+                _lastHasLogEntries = hasEntries;
+                CopyLogsCommand.RaiseCanExecuteChanged();
+            }
+
+            _logTextDirty = true;
+            if (_isLogExpanded && !_logRefreshTimer.IsEnabled)
+            {
+                _logRefreshTimer.Start();
+            }
         };
 
         _pollTimer = new DispatcherTimer
@@ -576,11 +643,15 @@ public sealed class MainViewModel : ViewModelBase
     public void PrepareForExit()
     {
         _pollTimer.Stop();
+        _logRefreshTimer.Stop();
         _logger.Info("GUI 正在退出并清理后台资源...");
         _isWindowMinimized = true;
+        _canAcceptPreviewFrames = false;
         Interlocked.Increment(ref _previewGeneration);
         _previewTargetCameraId = null;
-        Interlocked.Exchange(ref _pendingPreviewFrame, null);
+        ClearPendingPreviewFrame();
+        _previewFrameWidth = 0;
+        _previewFrameHeight = 0;
         IsCameraPreviewActive = false;
         CameraPreviewFrame = null;
         CameraPreviewStatusText = "正在退出...";
@@ -661,7 +732,10 @@ public sealed class MainViewModel : ViewModelBase
 
                 IsDaemonRunning = false;
                 DaemonStateText = "已停止";
+                _lastDaemonStateText = "已停止";
                 Streams.Clear();
+                _lastStreamsSignature = string.Empty;
+                _hasActiveCameraStream = false;
                 _wasCameraStreaming = false;
                 SyncCameraPreviewState();
                 StatusBanner = "Daemon 已停止。";
@@ -1261,7 +1335,10 @@ public sealed class MainViewModel : ViewModelBase
                 }
                 IsDaemonRunning = false;
                 DaemonStateText = "未连接";
+                _lastDaemonStateText = "未连接";
                 Streams.Clear();
+                _lastStreamsSignature = string.Empty;
+                _hasActiveCameraStream = false;
                 _wasCameraStreaming = false;
                 SyncCameraPreviewState();
                 return;
@@ -1271,19 +1348,29 @@ public sealed class MainViewModel : ViewModelBase
             ApplyStatusResponse(result.Data);
             await CheckAndPromptCredentialAsync(result.Data);
 
-            if (!IsBusy)
+            if (!IsBusy && !_isWindowMinimized)
             {
                 _pollTickCount++;
-                if (_pollTickCount % 2 == 0)
+                // 降低后台子进程轮询频率，避免周期性枚举采集源造成预览卡顿
+                if (_pollTickCount % 3 == 0)
                 {
                     await RefreshDevicesSilentAsync();
                 }
-                if (_pollTickCount % 3 == 0)
+                if (_pollTickCount % 10 == 0)
                 {
-                    await Task.WhenAll(
-                        RefreshDisplaysSilentAsync(),
-                        RefreshCamerasSilentAsync(),
-                        RefreshMicsSilentAsync());
+                    if (IsCameraPreviewActive)
+                    {
+                        await Task.WhenAll(
+                            RefreshDisplaysSilentAsync(),
+                            RefreshMicsSilentAsync());
+                    }
+                    else
+                    {
+                        await Task.WhenAll(
+                            RefreshDisplaysSilentAsync(),
+                            RefreshCamerasSilentAsync(),
+                            RefreshMicsSilentAsync());
+                    }
                 }
             }
         }
@@ -1407,7 +1494,7 @@ public sealed class MainViewModel : ViewModelBase
             return;
         }
 
-        DaemonStateText = resp.State switch
+        var nextDaemonStateText = resp.State switch
         {
             "idle" => "空闲",
             "discovering" => "扫描中",
@@ -1416,26 +1503,43 @@ public sealed class MainViewModel : ViewModelBase
             "pin_required" => "等待认证",
             _ => string.IsNullOrWhiteSpace(resp.State) ? "未知" : resp.State
         };
+        var stateChanged = !string.Equals(nextDaemonStateText, _lastDaemonStateText, StringComparison.Ordinal);
+        if (stateChanged)
+        {
+            _lastDaemonStateText = nextDaemonStateText;
+            DaemonStateText = nextDaemonStateText;
+        }
 
-        var prevSelectedIp = SelectedStream?.DeviceIp;
-        Streams.Clear();
         foreach (var stream in resp.Streams)
         {
-            if (!string.IsNullOrWhiteSpace(stream.Device) && _deviceAliases.TryGetValue(stream.Device, out var alias))
-            {
-                stream.CustomAlias = alias;
-            }
-            Streams.Add(stream);
+            stream.CustomAlias = !string.IsNullOrWhiteSpace(stream.Device) && _deviceAliases.TryGetValue(stream.Device, out var alias)
+                ? alias
+                : null;
         }
 
-        if (!string.IsNullOrWhiteSpace(prevSelectedIp))
+        var streamsSignature = BuildStreamsSignature(resp.Streams);
+        var streamsChanged = !string.Equals(streamsSignature, _lastStreamsSignature, StringComparison.Ordinal);
+        if (streamsChanged)
         {
-            SelectedStream = Streams.FirstOrDefault(s =>
-                string.Equals(s.DeviceIp, prevSelectedIp, StringComparison.OrdinalIgnoreCase));
-        }
-        if (SelectedStream is null && Streams.Count > 0)
-        {
-            SelectedStream = Streams[0];
+            _lastStreamsSignature = streamsSignature;
+            var prevSelectedIp = SelectedStream?.DeviceIp;
+            Streams.Clear();
+            foreach (var stream in resp.Streams)
+            {
+                Streams.Add(stream);
+            }
+
+            if (!string.IsNullOrWhiteSpace(prevSelectedIp))
+            {
+                SelectedStream = Streams.FirstOrDefault(s =>
+                    string.Equals(s.DeviceIp, prevSelectedIp, StringComparison.OrdinalIgnoreCase));
+            }
+            if (SelectedStream is null && Streams.Count > 0)
+            {
+                SelectedStream = Streams[0];
+            }
+
+            _hasActiveCameraStream = Streams.Any(s => !string.IsNullOrWhiteSpace(s.Camera));
         }
 
         if (resp.VolumeDb.HasValue)
@@ -1443,9 +1547,12 @@ public sealed class MainViewModel : ViewModelBase
             VolumePercent = DbToPercent(resp.VolumeDb.Value);
         }
 
-        RefreshCommandStates();
+        if (stateChanged || streamsChanged)
+        {
+            RefreshCommandStates();
+        }
 
-        var nowCameraStreaming = HasActiveCameraStream();
+        var nowCameraStreaming = _hasActiveCameraStream;
         var pendingConnect = string.Equals(resp.State, "connecting", StringComparison.OrdinalIgnoreCase)
             || string.Equals(resp.State, "pin_required", StringComparison.OrdinalIgnoreCase);
 
@@ -1460,19 +1567,34 @@ public sealed class MainViewModel : ViewModelBase
             // 摄像头投屏停止后延迟 500ms 再恢复预览，留出 daemon 释放设备的时间
             SyncCameraPreviewState(delayMs: 500);
         }
+        else
+        {
+            UpdateCanAcceptPreviewFrames();
+        }
     }
 
-    private bool HasActiveCameraStream()
-        => Streams.Any(s => !string.IsNullOrWhiteSpace(s.Camera));
+    private static string BuildStreamsSignature(IEnumerable<StreamInfo> streams)
+        => string.Join(";", streams.Select(s =>
+            $"{s.Device}|{s.CustomAlias}|{s.DeviceIp}|{s.State}|{s.Display}|{s.Camera}|{s.MediaSource}|" +
+            $"{s.AudioSource}|{s.Mic}|{s.NoAudio}|{s.AudioOnly}|{s.HasAudio}|{s.AudioMuted}|" +
+            $"{s.Width}x{s.Height}@{s.Fps}|{s.Codec}|{s.Encoder}|{s.BitrateKbps}|{s.AudioLeadMs}|{s.VideoLeadMs}"));
+
+    private bool HasActiveCameraStream() => _hasActiveCameraStream;
 
     private bool ShouldRunCameraPreview()
-        => IsCameraMode
-           && IsCameraPreviewEnabled
-           && SelectedCamera is not null
-           && !_isWindowMinimized
-           && !_isStartingCameraCast
-           && !_wasCameraStreaming
-           && !HasActiveCameraStream();
+    {
+        var shouldRun = IsCameraMode
+            && IsCameraPreviewEnabled
+            && SelectedCamera is not null
+            && !_isWindowMinimized
+            && !_isStartingCameraCast
+            && !_wasCameraStreaming
+            && !_hasActiveCameraStream;
+        _canAcceptPreviewFrames = shouldRun;
+        return shouldRun;
+    }
+
+    private void UpdateCanAcceptPreviewFrames() => _ = ShouldRunCameraPreview();
 
     private void SyncCameraPreviewState(int delayMs = 0)
     {
@@ -1558,23 +1680,63 @@ public sealed class MainViewModel : ViewModelBase
 
     private async Task StopCameraPreviewImmediateAsync(string statusText)
     {
+        _canAcceptPreviewFrames = false;
         Interlocked.Increment(ref _previewGeneration);
         _previewTargetCameraId = null;
-        Interlocked.Exchange(ref _pendingPreviewFrame, null);
+        ClearPendingPreviewFrame();
+        _previewFrameWidth = 0;
+        _previewFrameHeight = 0;
+        ResetPreviewRenderStats();
         IsCameraPreviewActive = false;
         CameraPreviewFrame = null;
         CameraPreviewStatusText = statusText;
         await _cameraPreview.StopAsync();
     }
 
+    private void ClearPendingPreviewFrame()
+    {
+        var stale = Interlocked.Exchange(ref _pendingPreviewFrame, null);
+        if (stale is not null)
+        {
+            _cameraPreview.ReleaseFrameBuffer(stale.Data);
+        }
+    }
+
+    private void ResetPreviewRenderStats()
+    {
+        _previewRenderedFrames = 0;
+        Interlocked.Exchange(ref _previewDroppedFrames, 0);
+        _previewRenderTotalTicks = 0;
+        _previewRenderMaxTicks = 0;
+        _previewStatsWindowStartTicks = 0;
+    }
+
     private void OnCameraPreviewFrameArrived(object? sender, CameraFrameEventArgs e)
     {
-        if (!ShouldRunCameraPreview())
+        if (!_canAcceptPreviewFrames)
         {
             return;
         }
 
-        Interlocked.Exchange(ref _pendingPreviewFrame, e);
+        var buffer = e.TakeBuffer();
+        if (buffer is null)
+        {
+            return;
+        }
+
+        var pending = new PendingPreviewFrame(buffer, e.Width, e.Height, e.Stride, Volatile.Read(ref _previewGeneration));
+        var dropped = Interlocked.Exchange(ref _pendingPreviewFrame, pending);
+        if (dropped is not null)
+        {
+            Interlocked.Increment(ref _previewDroppedFrames);
+            _cameraPreview.ReleaseFrameBuffer(dropped.Data);
+        }
+
+        SchedulePreviewRender();
+    }
+
+    private void SchedulePreviewRender()
+    {
         if (Interlocked.CompareExchange(ref _previewRenderScheduled, 1, 0) != 0)
         {
             return;
@@ -1583,52 +1745,142 @@ public sealed class MainViewModel : ViewModelBase
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.HasShutdownStarted)
         {
+            ClearPendingPreviewFrame();
             Interlocked.Exchange(ref _previewRenderScheduled, 0);
             return;
         }
 
-        dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+        try
         {
+            dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(RenderPendingPreviewFrame));
+        }
+        catch
+        {
+            ClearPendingPreviewFrame();
+            Interlocked.Exchange(ref _previewRenderScheduled, 0);
+        }
+    }
+
+    private void RenderPendingPreviewFrame()
+    {
+        try
+        {
+            var frame = Interlocked.Exchange(ref _pendingPreviewFrame, null);
+            if (frame is null)
+            {
+                return;
+            }
+
             try
             {
-                var frame = Interlocked.Exchange(ref _pendingPreviewFrame, null);
-                if (frame is null || !ShouldRunCameraPreview())
+                if (frame.Generation != Volatile.Read(ref _previewGeneration) || !ShouldRunCameraPreview())
                 {
                     return;
                 }
 
+                var renderStartTicks = Stopwatch.GetTimestamp();
                 if (_cameraPreviewFrame is null ||
                     _cameraPreviewFrame.PixelWidth != frame.Width ||
                     _cameraPreviewFrame.PixelHeight != frame.Height)
                 {
-                    var bmp = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgr24, null);
+                    var bmp = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgr32, null);
                     CameraPreviewFrame = bmp;
                 }
 
-                _cameraPreviewFrame!.WritePixels(
-                    new Int32Rect(0, 0, frame.Width, frame.Height),
-                    frame.Bgr24Data,
-                    frame.Stride,
-                    0);
-
-                if (!IsCameraPreviewActive)
+                // 直接锁定 BackBuffer 并整块拷贝，避免 WritePixels 内部额外复制与校验开销
+                var targetBmp = _cameraPreviewFrame!;
+                targetBmp.Lock();
+                try
                 {
+                    var dstStride = targetBmp.BackBufferStride;
+                    var dstPtr = targetBmp.BackBuffer;
+                    if (dstStride == frame.Stride)
+                    {
+                        Marshal.Copy(frame.Data, 0, dstPtr, frame.Stride * frame.Height);
+                    }
+                    else
+                    {
+                        var rowBytes = Math.Min(frame.Stride, dstStride);
+                        for (var y = 0; y < frame.Height; y++)
+                        {
+                            Marshal.Copy(frame.Data, y * frame.Stride, IntPtr.Add(dstPtr, y * dstStride), rowBytes);
+                        }
+                    }
+
+                    targetBmp.AddDirtyRect(new Int32Rect(0, 0, frame.Width, frame.Height));
+                }
+                finally
+                {
+                    targetBmp.Unlock();
+                }
+
+                var renderElapsedTicks = Stopwatch.GetTimestamp() - renderStartTicks;
+                if (_previewStatsWindowStartTicks == 0)
+                {
+                    _previewStatsWindowStartTicks = renderStartTicks;
+                }
+                _previewRenderedFrames++;
+                _previewRenderTotalTicks += renderElapsedTicks;
+                if (renderElapsedTicks > _previewRenderMaxTicks)
+                {
+                    _previewRenderMaxTicks = renderElapsedTicks;
+                }
+
+                if (!IsCameraPreviewActive || _previewFrameWidth != frame.Width || _previewFrameHeight != frame.Height)
+                {
+                    _previewFrameWidth = frame.Width;
+                    _previewFrameHeight = frame.Height;
                     IsCameraPreviewActive = true;
                     if (SelectedCamera is not null)
                     {
                         CameraPreviewStatusText = $"预览中: {SelectedCamera.Name} ({frame.Width}x{frame.Height})";
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                _logger.Error("渲染摄像头预览帧失败", ex);
+
+                LogPreviewRenderStatsIfDue(frame.Width, frame.Height);
             }
             finally
             {
-                Interlocked.Exchange(ref _previewRenderScheduled, 0);
+                _cameraPreview.ReleaseFrameBuffer(frame.Data);
             }
-        });
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("渲染摄像头预览帧失败", ex);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _previewRenderScheduled, 0);
+            if (_canAcceptPreviewFrames && Volatile.Read(ref _pendingPreviewFrame) is not null)
+            {
+                SchedulePreviewRender();
+            }
+        }
+    }
+
+    private void LogPreviewRenderStatsIfDue(int width, int height)
+    {
+        var nowTicks = Stopwatch.GetTimestamp();
+        var elapsedMs = (nowTicks - _previewStatsWindowStartTicks) * 1000.0 / Stopwatch.Frequency;
+        if (elapsedMs < PreviewStatsLogIntervalMs)
+        {
+            return;
+        }
+
+        var rendered = _previewRenderedFrames;
+        var dropped = Interlocked.Exchange(ref _previewDroppedFrames, 0);
+        var fps = rendered * 1000.0 / elapsedMs;
+        var avgRenderMs = rendered > 0 ? (_previewRenderTotalTicks * 1000.0 / Stopwatch.Frequency) / rendered : 0.0;
+        var maxRenderMs = _previewRenderMaxTicks * 1000.0 / Stopwatch.Frequency;
+
+        _logger.Info(
+            $"摄像头预览渲染统计: size={width}x{height}, uiFps={fps:0.0}, rendered={rendered}, " +
+            $"dropped={dropped}, avgRenderMs={avgRenderMs:0.00}, maxRenderMs={maxRenderMs:0.00}");
+
+        _previewStatsWindowStartTicks = nowTicks;
+        _previewRenderedFrames = 0;
+        _previewRenderTotalTicks = 0;
+        _previewRenderMaxTicks = 0;
     }
 
     private void OnCameraPreviewFailed(object? sender, string message)
@@ -1641,6 +1893,10 @@ public sealed class MainViewModel : ViewModelBase
 
         dispatcher.BeginInvoke(() =>
         {
+            ClearPendingPreviewFrame();
+            _previewFrameWidth = 0;
+            _previewFrameHeight = 0;
+            ResetPreviewRenderStats();
             IsCameraPreviewActive = false;
             CameraPreviewFrame = null;
             CameraPreviewStatusText = $"预览不可用：{message}";
@@ -1669,6 +1925,7 @@ public sealed class MainViewModel : ViewModelBase
             SelectedStream = Streams.FirstOrDefault(s =>
                 string.Equals(s.DeviceIp, selectedIp, StringComparison.OrdinalIgnoreCase));
         }
+        _lastStreamsSignature = BuildStreamsSignature(Streams);
     }
 
     private async Task CheckAndPromptCredentialAsync(DaemonResponse resp)
@@ -1758,9 +2015,16 @@ public sealed class MainViewModel : ViewModelBase
         }
     }
 
+    private void RebuildLogTextNow()
+    {
+        _logText = string.Join(Environment.NewLine, _logger.Entries);
+        _logTextDirty = false;
+        OnPropertyChanged(nameof(LogText));
+    }
+
     private void CopyLogs()
     {
-        var text = LogText;
+        var text = string.Join(Environment.NewLine, _logger.Entries);
         if (string.IsNullOrEmpty(text))
         {
             return;

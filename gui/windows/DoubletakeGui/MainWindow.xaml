@@ -564,10 +564,11 @@
         </Grid>
 
         <!-- 底部：可折叠实时日志 -->
-        <Expander Grid.Row="2"
+        <Expander x:Name="LogExpander"
+                  Grid.Row="2"
                   Margin="0,12,0,8"
                   Header="运行日志（记录核心流程、CLI 参数与异常堆栈）"
-                  IsExpanded="False">
+                  IsExpanded="{Binding IsLogExpanded, Mode=TwoWay}">
             <Border Style="{StaticResource CardBorderStyle}" Margin="0,6,0,0" Padding="10">
                 <Grid>
                     <Grid.RowDefinitions>

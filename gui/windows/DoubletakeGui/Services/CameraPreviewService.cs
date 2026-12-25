@@ -1,14 +1,35 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 
 namespace DoubletakeGui.Services;
 
+/// <summary>
+/// 单帧摄像头预览数据（Bgr32 像素格式，顶部起始）。调用方须通过 <see cref="TakeBuffer"/> 转移缓冲并在使用后归还缓冲池。
+/// </summary>
 public sealed class CameraFrameEventArgs : EventArgs
 {
-    public required byte[] Bgr24Data { get; init; }
-    public int Width { get; init; }
-    public int Height { get; init; }
-    public int Stride { get; init; }
+    private byte[]? _pixelData;
+
+    internal CameraFrameEventArgs(byte[] pixelData, int width, int height, int stride)
+    {
+        _pixelData = pixelData;
+        Width = width;
+        Height = height;
+        Stride = stride;
+    }
+
+    public byte[] PixelData => Volatile.Read(ref _pixelData) ?? Array.Empty<byte>();
+    public int Width { get; }
+    public int Height { get; }
+    public int Stride { get; }
+
+    /// <summary>
+    /// 转移像素缓冲所有权（仅首次调用返回非空），用完后须调用 <see cref="CameraPreviewService.ReleaseFrameBuffer"/> 归还。
+    /// </summary>
+    public byte[]? TakeBuffer() => Interlocked.Exchange(ref _pixelData, null);
 }
 
 /// <summary>
@@ -45,15 +66,22 @@ public sealed class CameraPreviewService : IDisposable
     }
 
     private const int VfwEWrongState = unchecked((int)0x80040227);
-    private const int PreviewFrameIntervalMs = 50; // ~20 fps 预览足够流畅且低 CPU 占用
+    private const int TargetPreviewFrameIntervalMs = 33; // ~30 fps 目标预览帧率（结合重复帧跳过与截止时间调度）
+    private const int EmptyPollIntervalMs = 16;          // 首帧/空缓冲轮询间隔，加快出画
+    private const long FirstFrameWarnMs = 2000;
+    private const long StatsLogIntervalMs = 5000;
+    private const int MaxPooledFrameBuffers = 3;         // 采集 / 待渲染 / UI 渲染三缓冲上限
 
     private readonly AppLogger _logger;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+    private readonly ConcurrentQueue<byte[]> _framePool = new();
 
     private CancellationTokenSource? _cts;
     private Thread? _workerThread;
-    private string? _activeCameraId;
-    private bool _disposed;
+    private volatile string? _activeCameraId;
+    private volatile bool _disposed;
+    private int _pooledBufferSize;
+    private int _pooledBufferCount;
 
     public event EventHandler<CameraFrameEventArgs>? FrameArrived;
     public event EventHandler<string>? PreviewFailed;
@@ -65,6 +93,53 @@ public sealed class CameraPreviewService : IDisposable
 
     public string? ActiveCameraId => _activeCameraId;
     public bool IsRunning => _workerThread is { IsAlive: true };
+
+    /// <summary>
+    /// 将渲染完毕或被丢弃的帧缓冲归还至内部三缓冲池，避免 LOH 重复分配。
+    /// </summary>
+    public void ReleaseFrameBuffer(byte[]? buffer)
+    {
+        if (buffer is null || _disposed)
+        {
+            return;
+        }
+
+        if (buffer.Length != Volatile.Read(ref _pooledBufferSize))
+        {
+            return;
+        }
+
+        if (Interlocked.Increment(ref _pooledBufferCount) <= MaxPooledFrameBuffers)
+        {
+            _framePool.Enqueue(buffer);
+            return;
+        }
+
+        Interlocked.Decrement(ref _pooledBufferCount);
+    }
+
+    private byte[] AcquireFrameBuffer(int requiredSize)
+    {
+        while (_framePool.TryDequeue(out var pooled))
+        {
+            Interlocked.Decrement(ref _pooledBufferCount);
+            if (pooled.Length == requiredSize)
+            {
+                return pooled;
+            }
+        }
+
+        return new byte[requiredSize];
+    }
+
+    private void ClearFramePool(int nextBufferSize = 0)
+    {
+        Volatile.Write(ref _pooledBufferSize, nextBufferSize);
+        while (_framePool.TryDequeue(out _))
+        {
+            Interlocked.Decrement(ref _pooledBufferCount);
+        }
+    }
 
     public async Task StartAsync(string cameraId, string cameraName)
     {
@@ -238,27 +313,49 @@ public sealed class CameraPreviewService : IDisposable
             _logger.Info($"摄像头预览已就绪: name={cameraName}, format={pixelFormat}, size={width}x{height}, bottomUp={bottomUp}");
             startedTcs.TrySetResult(true);
 
-            int dstStride = (width * 3 + 3) & ~3;
+            int dstStride = width * 4;
             int dstBytes = dstStride * height;
             int minSrcBytes = GetMinSourceBytes(pixelFormat, width, height);
-            byte[] rawBuffer = new byte[Math.Max(minSrcBytes, dstBytes)];
-            byte[] topDownBuffer = new byte[dstBytes];
+            int initialRawSize = Math.Max(minSrcBytes, dstBytes);
+            byte[] rawBuffer = new byte[initialRawSize];
+            byte[] prevRawBuffer = new byte[initialRawSize];
+            int prevRawLen = 0;
             IntPtr unmanagedRaw = Marshal.AllocHGlobal(rawBuffer.Length);
+
+            ClearFramePool(dstBytes);
+
             bool receivedAnyFrame = false;
-            int emptyPollCount = 0;
+            bool warnedFirstFrameTimeout = false;
+            long startTicks = Stopwatch.GetTimestamp();
+            long statsWindowStartTicks = startTicks;
+            long intervalTicks = (long)(Stopwatch.Frequency * (TargetPreviewFrameIntervalMs / 1000.0));
+            long nextDeadlineTicks = startTicks + intervalTicks;
+
+            long emittedFrames = 0;
+            long dupSkippedFrames = 0;
+            long pollErrorCount = 0;
+            long totalGrabTicks = 0;
+            long totalConvertTicks = 0;
+            long maxConvertTicks = 0;
+            long grabSamples = 0;
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
                     int bufSize = 0;
+                    long grabStartTicks = Stopwatch.GetTimestamp();
                     int sizeHr = grabber!.GetCurrentBuffer(ref bufSize, IntPtr.Zero);
                     if (sizeHr == VfwEWrongState || bufSize <= 0 || sizeHr < 0)
                     {
-                        if (!receivedAnyFrame && ++emptyPollCount == 40)
+                        pollErrorCount++;
+                        if (!receivedAnyFrame && !warnedFirstFrameTimeout &&
+                            ElapsedMs(startTicks, Stopwatch.GetTimestamp()) >= FirstFrameWarnMs)
                         {
+                            warnedFirstFrameTimeout = true;
                             _logger.Warn($"摄像头预览等待首帧超时: name={cameraName}, format={pixelFormat}, hr=0x{sizeHr:X8}, bufSize={bufSize}");
                         }
-                        WaitInterval(ct);
+                        WaitForHandle(ct, EmptyPollIntervalMs);
+                        nextDeadlineTicks = Stopwatch.GetTimestamp() + intervalTicks;
                         continue;
                     }
 
@@ -267,6 +364,7 @@ public sealed class CameraPreviewService : IDisposable
                         rawBuffer = new byte[bufSize];
                         Marshal.FreeHGlobal(unmanagedRaw);
                         unmanagedRaw = Marshal.AllocHGlobal(bufSize);
+                        prevRawLen = 0;
                     }
 
                     int copied = bufSize;
@@ -274,26 +372,92 @@ public sealed class CameraPreviewService : IDisposable
                     if (readHr >= 0 && copied >= minSrcBytes)
                     {
                         Marshal.Copy(unmanagedRaw, rawBuffer, 0, copied);
-                        ConvertToTopDownBgr24(pixelFormat, rawBuffer, copied, topDownBuffer, width, height, dstStride, bottomUp);
+                        long afterGrabTicks = Stopwatch.GetTimestamp();
+                        totalGrabTicks += afterGrabTicks - grabStartTicks;
+                        grabSamples++;
 
-                        var frameCopy = new byte[dstBytes];
-                        Buffer.BlockCopy(topDownBuffer, 0, frameCopy, 0, dstBytes);
-                        receivedAnyFrame = true;
-                        FrameArrived?.Invoke(this, new CameraFrameEventArgs
+                        // 精确 SIMD 字节对比：摄像头未产出新帧时跳过整帧色彩转换与 UI 上传
+                        if (prevRawLen == copied &&
+                            rawBuffer.AsSpan(0, copied).SequenceEqual(prevRawBuffer.AsSpan(0, copied)))
                         {
-                            Bgr24Data = frameCopy,
-                            Width = width,
-                            Height = height,
-                            Stride = dstStride
-                        });
+                            dupSkippedFrames++;
+                        }
+                        else
+                        {
+                            var handler = FrameArrived;
+                            if (handler is not null)
+                            {
+                                byte[] dstBuffer = AcquireFrameBuffer(dstBytes);
+                                long convertStartTicks = Stopwatch.GetTimestamp();
+                                ConvertToTopDownBgr32(pixelFormat, rawBuffer, copied, dstBuffer, width, height, dstStride, bottomUp);
+                                long convertElapsed = Stopwatch.GetTimestamp() - convertStartTicks;
+                                totalConvertTicks += convertElapsed;
+                                if (convertElapsed > maxConvertTicks)
+                                {
+                                    maxConvertTicks = convertElapsed;
+                                }
+
+                                receivedAnyFrame = true;
+                                emittedFrames++;
+                                var args = new CameraFrameEventArgs(dstBuffer, width, height, dstStride);
+                                try
+                                {
+                                    handler.Invoke(this, args);
+                                }
+                                finally
+                                {
+                                    var unconsumed = args.TakeBuffer();
+                                    if (unconsumed is not null)
+                                    {
+                                        ReleaseFrameBuffer(unconsumed);
+                                    }
+                                }
+                            }
+
+                            if (prevRawBuffer.Length < copied)
+                            {
+                                prevRawBuffer = new byte[rawBuffer.Length];
+                            }
+                            (rawBuffer, prevRawBuffer) = (prevRawBuffer, rawBuffer);
+                            prevRawLen = copied;
+                        }
+                    }
+                    else
+                    {
+                        pollErrorCount++;
                     }
 
-                    WaitInterval(ct);
+                    long nowTicks = Stopwatch.GetTimestamp();
+                    double statsElapsedMs = ElapsedMs(statsWindowStartTicks, nowTicks);
+                    if (statsElapsedMs >= StatsLogIntervalMs)
+                    {
+                        double fps = emittedFrames * 1000.0 / statsElapsedMs;
+                        double avgGrabMs = grabSamples > 0 ? TicksToMs(totalGrabTicks) / grabSamples : 0.0;
+                        double avgConvertMs = emittedFrames > 0 ? TicksToMs(totalConvertTicks) / emittedFrames : 0.0;
+                        double maxConvertMs = TicksToMs(maxConvertTicks);
+                        _logger.Info(
+                            $"摄像头预览采集统计: name={cameraName}, format={pixelFormat}, size={width}x{height}, " +
+                            $"fps={fps:0.0}, emitted={emittedFrames}, dupSkipped={dupSkippedFrames}, pollErr={pollErrorCount}, " +
+                            $"avgGrabMs={avgGrabMs:0.00}, avgConvertMs={avgConvertMs:0.00}, maxConvertMs={maxConvertMs:0.00}, " +
+                            $"pool={Volatile.Read(ref _pooledBufferCount)}");
+
+                        statsWindowStartTicks = nowTicks;
+                        emittedFrames = 0;
+                        dupSkippedFrames = 0;
+                        pollErrorCount = 0;
+                        totalGrabTicks = 0;
+                        totalConvertTicks = 0;
+                        maxConvertTicks = 0;
+                        grabSamples = 0;
+                    }
+
+                    WaitUntilNextFrame(ct, ref nextDeadlineTicks, intervalTicks);
                 }
             }
             finally
             {
                 Marshal.FreeHGlobal(unmanagedRaw);
+                ClearFramePool();
             }
         }
         catch (OperationCanceledException)
@@ -413,7 +577,7 @@ public sealed class CameraPreviewService : IDisposable
         _ => 0
     };
 
-    private static void ConvertToTopDownBgr24(
+    private static void ConvertToTopDownBgr32(
         PreviewPixelFormat format,
         byte[] src,
         int srcLen,
@@ -425,31 +589,41 @@ public sealed class CameraPreviewService : IDisposable
     {
         switch (format)
         {
-            case PreviewPixelFormat.Rgb24:
-            {
-                int srcStride = (width * 3 + 3) & ~3;
-                for (int y = 0; y < height; y++)
-                {
-                    int srcY = bottomUp ? (height - 1 - y) : y;
-                    Buffer.BlockCopy(src, srcY * srcStride, dst, y * dstStride, Math.Min(srcStride, dstStride));
-                }
-                break;
-            }
             case PreviewPixelFormat.Rgb32:
             {
                 int srcStride = width * 4;
+                if (srcLen < srcStride * height)
+                {
+                    return;
+                }
+                if (!bottomUp)
+                {
+                    Buffer.BlockCopy(src, 0, dst, 0, dstStride * height);
+                    return;
+                }
+                for (int y = 0; y < height; y++)
+                {
+                    int srcY = height - 1 - y;
+                    Buffer.BlockCopy(src, srcY * srcStride, dst, y * dstStride, srcStride);
+                }
+                break;
+            }
+            case PreviewPixelFormat.Rgb24:
+            {
+                int srcStride = (width * 3 + 3) & ~3;
+                if (srcLen < srcStride * height)
+                {
+                    return;
+                }
                 for (int y = 0; y < height; y++)
                 {
                     int srcY = bottomUp ? (height - 1 - y) : y;
-                    int sRow = srcY * srcStride;
-                    int dRow = y * dstStride;
+                    ReadOnlySpan<byte> sRow = src.AsSpan(srcY * srcStride, width * 3);
+                    Span<uint> dRow = MemoryMarshal.Cast<byte, uint>(dst.AsSpan(y * dstStride, width * 4));
                     for (int x = 0; x < width; x++)
                     {
-                        int s = sRow + x * 4;
-                        int d = dRow + x * 3;
-                        dst[d] = src[s];
-                        dst[d + 1] = src[s + 1];
-                        dst[d + 2] = src[s + 2];
+                        int s = x * 3;
+                        dRow[x] = 0xFF000000u | ((uint)sRow[s + 2] << 16) | ((uint)sRow[s + 1] << 8) | sRow[s];
                     }
                 }
                 break;
@@ -459,20 +633,28 @@ public sealed class CameraPreviewService : IDisposable
                 int uvOffset = width * height;
                 int safeW = width & ~1;
                 int safeH = height & ~1;
+                if (srcLen < uvOffset + (safeH >> 1) * width)
+                {
+                    return;
+                }
                 for (int y = 0; y < safeH; y++)
                 {
-                    int yRow = y * width;
-                    int uvRow = uvOffset + (y >> 1) * width;
-                    int dRow = y * dstStride;
-                    for (int x = 0; x < safeW; x++)
+                    ReadOnlySpan<byte> yRow = src.AsSpan(y * width, safeW);
+                    ReadOnlySpan<byte> uvRow = src.AsSpan(uvOffset + (y >> 1) * width, safeW);
+                    Span<uint> dRow = MemoryMarshal.Cast<byte, uint>(dst.AsSpan(y * dstStride, safeW * 4));
+                    for (int x = 0; x < safeW; x += 2)
                     {
-                        int uvIdx = uvRow + (x & ~1);
-                        WriteYuvPixelToBgr(
-                            src[yRow + x],
-                            src[uvIdx],
-                            src[uvIdx + 1],
-                            dst,
-                            dRow + x * 3);
+                        int d = uvRow[x] - 128;
+                        int e = uvRow[x + 1] - 128;
+                        int rOff = 409 * e + 128;
+                        int gOff = -100 * d - 208 * e + 128;
+                        int bOff = 516 * d + 128;
+
+                        int c0 = 298 * (yRow[x] - 16);
+                        dRow[x] = PackBgr32(c0 + bOff, c0 + gOff, c0 + rOff);
+
+                        int c1 = 298 * (yRow[x + 1] - 16);
+                        dRow[x + 1] = PackBgr32(c1 + bOff, c1 + gOff, c1 + rOff);
                     }
                 }
                 break;
@@ -480,19 +662,28 @@ public sealed class CameraPreviewService : IDisposable
             case PreviewPixelFormat.Yuy2:
             {
                 int srcStride = width * 2;
+                int safeW = width & ~1;
+                if (srcLen < srcStride * height)
+                {
+                    return;
+                }
                 for (int y = 0; y < height; y++)
                 {
-                    int sRow = y * srcStride;
-                    int dRow = y * dstStride;
-                    for (int x = 0; x + 1 < width; x += 2)
+                    ReadOnlySpan<byte> sRow = src.AsSpan(y * srcStride, safeW * 2);
+                    Span<uint> dRow = MemoryMarshal.Cast<byte, uint>(dst.AsSpan(y * dstStride, safeW * 4));
+                    for (int x = 0; x < safeW; x += 2)
                     {
-                        int s = sRow + x * 2;
-                        byte y0 = src[s];
-                        byte u = src[s + 1];
-                        byte y1 = src[s + 2];
-                        byte v = src[s + 3];
-                        WriteYuvPixelToBgr(y0, u, v, dst, dRow + x * 3);
-                        WriteYuvPixelToBgr(y1, u, v, dst, dRow + (x + 1) * 3);
+                        int s = x * 2;
+                        int c0 = 298 * (sRow[s] - 16);
+                        int d = sRow[s + 1] - 128;
+                        int c1 = 298 * (sRow[s + 2] - 16);
+                        int e = sRow[s + 3] - 128;
+                        int rOff = 409 * e + 128;
+                        int gOff = -100 * d - 208 * e + 128;
+                        int bOff = 516 * d + 128;
+
+                        dRow[x] = PackBgr32(c0 + bOff, c0 + gOff, c0 + rOff);
+                        dRow[x + 1] = PackBgr32(c1 + bOff, c1 + gOff, c1 + rOff);
                     }
                 }
                 break;
@@ -512,18 +703,25 @@ public sealed class CameraPreviewService : IDisposable
                 }
                 for (int y = 0; y < safeH; y++)
                 {
-                    int yRow = y * width;
-                    int uvRow = (y >> 1) * halfW;
-                    int dRow = y * dstStride;
-                    for (int x = 0; x < safeW; x++)
+                    int uvRowOffset = (y >> 1) * halfW;
+                    ReadOnlySpan<byte> yRow = src.AsSpan(y * width, safeW);
+                    ReadOnlySpan<byte> uRow = src.AsSpan(uOffset + uvRowOffset, halfW);
+                    ReadOnlySpan<byte> vRow = src.AsSpan(vOffset + uvRowOffset, halfW);
+                    Span<uint> dRow = MemoryMarshal.Cast<byte, uint>(dst.AsSpan(y * dstStride, safeW * 4));
+                    for (int x = 0; x < safeW; x += 2)
                     {
-                        int uvIdx = uvRow + (x >> 1);
-                        WriteYuvPixelToBgr(
-                            src[yRow + x],
-                            src[uOffset + uvIdx],
-                            src[vOffset + uvIdx],
-                            dst,
-                            dRow + x * 3);
+                        int uvIdx = x >> 1;
+                        int d = uRow[uvIdx] - 128;
+                        int e = vRow[uvIdx] - 128;
+                        int rOff = 409 * e + 128;
+                        int gOff = -100 * d - 208 * e + 128;
+                        int bOff = 516 * d + 128;
+
+                        int c0 = 298 * (yRow[x] - 16);
+                        dRow[x] = PackBgr32(c0 + bOff, c0 + gOff, c0 + rOff);
+
+                        int c1 = 298 * (yRow[x + 1] - 16);
+                        dRow[x + 1] = PackBgr32(c1 + bOff, c1 + gOff, c1 + rOff);
                     }
                 }
                 break;
@@ -531,22 +729,48 @@ public sealed class CameraPreviewService : IDisposable
         }
     }
 
-    private static void WriteYuvPixelToBgr(byte yVal, byte uVal, byte vVal, byte[] dst, int dstOffset)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint PackBgr32(int bScaled, int gScaled, int rScaled)
     {
-        int c = yVal - 16;
-        int d = uVal - 128;
-        int e = vVal - 128;
-        int r = (298 * c + 409 * e + 128) >> 8;
-        int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-        int b = (298 * c + 516 * d + 128) >> 8;
-        dst[dstOffset] = (byte)(b < 0 ? 0 : (b > 255 ? 255 : b));
-        dst[dstOffset + 1] = (byte)(g < 0 ? 0 : (g > 255 ? 255 : g));
-        dst[dstOffset + 2] = (byte)(r < 0 ? 0 : (r > 255 ? 255 : r));
+        int b = bScaled >> 8;
+        int g = gScaled >> 8;
+        int r = rScaled >> 8;
+        uint bu = (uint)b <= 255u ? (uint)b : (b < 0 ? 0u : 255u);
+        uint gu = (uint)g <= 255u ? (uint)g : (g < 0 ? 0u : 255u);
+        uint ru = (uint)r <= 255u ? (uint)r : (r < 0 ? 0u : 255u);
+        return 0xFF000000u | (ru << 16) | (gu << 8) | bu;
     }
 
-    private static void WaitInterval(CancellationToken ct)
+    private static double ElapsedMs(long startTicks, long endTicks)
+        => (endTicks - startTicks) * 1000.0 / Stopwatch.Frequency;
+
+    private static double TicksToMs(long ticks)
+        => ticks * 1000.0 / Stopwatch.Frequency;
+
+    private static void WaitUntilNextFrame(CancellationToken ct, ref long nextDeadlineTicks, long intervalTicks)
     {
-        if (ct.WaitHandle.WaitOne(PreviewFrameIntervalMs))
+        long nowTicks = Stopwatch.GetTimestamp();
+        long remainingTicks = nextDeadlineTicks - nowTicks;
+        if (remainingTicks > 0)
+        {
+            int waitMs = (int)Math.Ceiling(remainingTicks * 1000.0 / Stopwatch.Frequency);
+            WaitForHandle(ct, waitMs);
+            nextDeadlineTicks += intervalTicks;
+            if (nextDeadlineTicks <= Stopwatch.GetTimestamp())
+            {
+                nextDeadlineTicks = Stopwatch.GetTimestamp() + intervalTicks;
+            }
+            return;
+        }
+
+        ct.ThrowIfCancellationRequested();
+        // 已落后于目标节奏时重置截止时间，避免突发连续补帧占满 CPU
+        nextDeadlineTicks = nowTicks + intervalTicks;
+    }
+
+    private static void WaitForHandle(CancellationToken ct, int milliseconds)
+    {
+        if (ct.WaitHandle.WaitOne(milliseconds))
         {
             ct.ThrowIfCancellationRequested();
         }
@@ -784,6 +1008,7 @@ public sealed class CameraPreviewService : IDisposable
         try
         {
             StopWorkerThreadSync();
+            ClearFramePool();
         }
         finally
         {
