@@ -761,9 +761,20 @@ static BOOL dt_win_screen(DTWinVideo *video) {
         if (cx >= 0 && cx < sw && cy >= 0 && cy < sh) {
             ICONINFO icon;
             if (GetIconInfo(cursor.hCursor, &icon)) {
+                int saved = 0;
+                if (x || y) {
+                    // Clip cursor to the active picture rect so letterbox margins stay clean without per-frame PatBlt.
+                    saved = SaveDC(video->target);
+                    if (saved) {
+                        IntersectClipRect(video->target, x, y, x + w, y + h);
+                    }
+                }
                 DrawIconEx(video->target, x + cx * w / sw - (int)icon.xHotspot,
                     y + cy * h / sh - (int)icon.yHotspot, cursor.hCursor,
                     0, 0, 0, NULL, DI_NORMAL);
+                if (saved) {
+                    RestoreDC(video->target, saved);
+                }
                 if (icon.hbmMask) DeleteObject(icon.hbmMask);
                 if (icon.hbmColor) DeleteObject(icon.hbmColor);
             }
